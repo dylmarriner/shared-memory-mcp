@@ -1,0 +1,11 @@
+services:
+  memory-mcp:
+    build: .
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - DB_PATH=/app/data/memory.db
+    # Authentication handled by Tailscale network
+    restart: always

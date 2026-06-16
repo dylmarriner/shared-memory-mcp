@@ -159,6 +159,73 @@ TOOLS = [
             "required": ["agent_id"],
         },
     },
+    {
+        "name": "brainsync_search",
+        "description": "WHEN TO USE: To search BrainSync project memory for architecture decisions, gotchas, conventions, and past fixes. Queries the local BrainSync knowledge base for the specified project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"},
+                "project": {"type": "string", "default": "development1", "description": "BrainSync project name"},
+                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
+                "mode": {"type": "string", "enum": ["semantic", "fulltext", "both"], "default": "semantic"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "brainsync_save",
+        "description": "WHEN TO USE: To save an architectural decision, gotcha, convention, or fix to BrainSync project memory. These persist locally and sync back to Nexus.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short title for the observation"},
+                "content": {"type": "string", "description": "Full observation content"},
+                "project": {"type": "string", "default": "development1"},
+                "category": {
+                    "type": "string",
+                    "enum": ["how-it-works", "gotcha", "decision", "convention", "problem-fix", "what-changed", "discovery", "trade-off", "tool-pattern"],
+                    "default": "how-it-works",
+                },
+            },
+            "required": ["title", "content"],
+        },
+    },
+    {
+        "name": "brainsync_context",
+        "description": "WHEN TO USE: At the start of a session to load full BrainSync project context including recent observations, active gotchas, and conventions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "development1"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "brainsync_gotchas",
+        "description": "WHEN TO USE: Before starting work on a project to check for known traps, breaking changes, and critical warnings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "development1"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "brainsync_sync",
+        "description": "WHEN TO USE: To pull all BrainSync observations for a project into Nexus memories so they are searchable via memory_recall across all agents.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "default": "development1"},
+                "agent_id": {"type": "string", "default": "default"},
+                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
+            },
+            "required": [],
+        },
+    },
 ]
 
 
@@ -281,6 +348,76 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
             }, headers=headers)
             r.raise_for_status()
             return r.json()["reflection"]
+
+        elif tool == "brainsync_search":
+            r = await client.post(f"{base}/v1/brainsync/search", json={
+                "query": args.get("query", ""),
+                "project": args.get("project", "development1"),
+                "limit": args.get("limit", 10),
+                "mode": args.get("mode", "semantic"),
+            }, headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            if not d.get("results"):
+                return "No BrainSync observations found."
+            lines = [f"BrainSync: {d['total']} results for project '{d['project']}':\n"]
+            for i, obs in enumerate(d["results"], 1):
+                title = obs.get("title", "")
+                content = obs.get("content", obs.get("text", ""))[:300]
+                cat = obs.get("category", "")
+                lines.append(f"{i}. [{cat}] {title}: {content}")
+            return "\n".join(lines)
+
+        elif tool == "brainsync_save":
+            r = await client.post(f"{base}/v1/brainsync/save", json={
+                "title": args.get("title", ""),
+                "content": args.get("content", ""),
+                "project": args.get("project", "development1"),
+                "category": args.get("category", "how-it-works"),
+            }, headers=headers)
+            r.raise_for_status()
+            return f"Saved to BrainSync project '{args.get('project', 'development1')}'"
+
+        elif tool == "brainsync_context":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/brainsync/context/{project}", headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            lines = [f"BrainSync context for '{project}':"]
+            for k, v in d.items():
+                if isinstance(v, list):
+                    lines.append(f"\n{k} ({len(v)}):")
+                    for item in v[:5]:
+                        t = item.get("title", "") if isinstance(item, dict) else str(item)
+                        lines.append(f"  - {t}")
+                elif v:
+                    lines.append(f"\n{k}: {v}")
+            return "\n".join(lines)
+
+        elif tool == "brainsync_gotchas":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/brainsync/gotchas/{project}", headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            results = d.get("results", [])
+            if not results:
+                return f"No gotchas found for project '{project}'."
+            lines = [f"BrainSync gotchas for '{project}' ({len(results)}):"]
+            for obs in results:
+                t = obs.get("title", "")
+                c = obs.get("content", obs.get("text", ""))[:200]
+                lines.append(f"  ⚠ {t}: {c}")
+            return "\n".join(lines)
+
+        elif tool == "brainsync_sync":
+            r = await client.post(f"{base}/v1/brainsync/sync", json={
+                "project": args.get("project", "development1"),
+                "agent_id": args.get("agent_id", "default"),
+                "limit": args.get("limit", 100),
+            }, headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            return f"BrainSync sync complete: saved={d['saved']} skipped={d['skipped']} project='{d['project']}' agent='{d['agent_id']}'"
 
         elif tool == "agent_represent":
             agent_id = args.get("agent_id", "")

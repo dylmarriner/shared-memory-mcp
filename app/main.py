@@ -26,6 +26,7 @@ from app.routers.admin import router as admin_router
 from app.routers.browse import router as browse_router
 from app.routers.stream import router as stream_router
 from app.mcp import mcp_router
+from app.routers.brainsync import router as brainsync_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -170,7 +171,8 @@ app.include_router(search_router,  prefix="/v1/search",  tags=["search"],  depen
 app.include_router(admin_router,   prefix="/v1",         tags=["admin"],   dependencies=[Depends(_verify_key)])
 app.include_router(browse_router,  prefix="/v1/browse",  tags=["browse"],  dependencies=[Depends(_verify_key)])
 app.include_router(stream_router,  prefix="/v1",         tags=["stream"])  # auth handled internally (EventSource can't set headers)
-app.include_router(mcp_router,     prefix="/mcp",        tags=["mcp"],   dependencies=[Depends(_verify_key)])
+app.include_router(mcp_router,        prefix="/mcp",           tags=["mcp"],        dependencies=[Depends(_verify_key)])
+app.include_router(brainsync_router,  prefix="/v1/brainsync",  tags=["brainsync"],  dependencies=[Depends(_verify_key)])
 
 
 @app.get("/.well-known/nexus/openapi.json", include_in_schema=False)

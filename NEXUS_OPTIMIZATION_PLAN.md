@@ -215,3 +215,104 @@ After Phase 1:
 - LLM calls per 20 jobs: 20 + 0 pattern + 1 summary = 21 (66% reduction)
 - Embedding calls: variable (cached)
 - Summary rebuilds: only on session start (95%+ reduction)
+
+
+## PHASE 6 — PAPERCLIP INTEGRATION
+
+### Overview
+Paperclip (`/media/kubuntux/DEVELOPMENT1/paperclip/`) is a control plane for AI-agent companies.
+It already has a `plugin-agent-memory` plugin with full memory infrastructure (store, recall, decay, indexing, shared state).
+Goal: Make Paperclip-managed agents use Nexus as their memory backend instead of Paperclip's internal DB.
+
+### 6.1 Nexus Adapter for Paperclip Memory Plugin
+**Files:** `packages/plugins/plugin-agent-memory/src/memory/store.ts`, `recall.ts`, `decay.ts`
+
+Replace Paperclip's internal DB calls with Nexus API calls.
+The existing `MemoryKind` system maps directly to Nexus memory types:
+  - `identity` → Nexus `world` + tag `identity`
+  - `project_context` → Nexus `world` + tag `project_context`
+  - `file_knowledge` → Nexus `world` + tag `file_knowledge`
+  - `decision` → Nexus `observation` + tag `decision`
+  - `task_context` → Nexus `experience` + tag `task_context`
+  - `error_pattern` → Nexus `lesson` + tag `error_pattern`
+  - `session_summary` → Nexus `experience` + tag `session_summary`
+
+```typescript
+// nexus-adapter.ts — pluggable memory backend
+import { request } from "node:https";
+
+const NEXUS_URL = process.env.NEXUS_URL || "http://100.93.75.87:7777";
+const NEXUS_SECRET = process.env.NEXUS_SECRET || "...";
+
+async function nexusPost(path: string, body: any) {
+  // POST to Nexus API with auth
+}
+
+// Replace storeMemory() internal DB writes with:
+export async function storeMemory(ctx, input) {
+  const nexusType = kindToNexusType(input.kind);
+  await nexusPost("/v1/memory/save", {
+    content: input.content,
+    agent_id: input.agentId,
+    memory_type: nexusType,
+    importance: (input.importance || 5) / 10,  // normalize 1-10 → 0-1
+    tags: [input.kind, ...(input.tags || [])],
+    metadata: { paperclip: true, company_id: input.companyId }
+  });
+}
+
+// Replace recall() internal DB queries with:
+export async function recall(ctx, query) {
+  const results = await nexusPost("/v1/memory/recall", {
+    query: query.query || query.kind || "",
+    agent_id: query.agentId,
+    limit: query.limit || 10,
+    memory_types: [kindToNexusType(query.kind)]
+  });
+  return results.results.map(nexusToPaperclipFormat);
+}
+```
+
+### 6.2 Configuration
+**File:** `packages/plugins/plugin-agent-memory/src/config/schema.ts`
+
+```typescript
+nexusUrl: z.string().optional().describe("Nexus server URL (default: http://100.93.75.87:7777)"),
+nexusSecret: z.string().optional().describe("Nexus API secret"),
+nexusEnabled: z.boolean().optional().describe("Use Nexus as memory backend (default: false)"),
+```
+
+### 6.3 Paperclip Agent Identity Sync
+When a Paperclip agent starts a session:
+  1. Check Nexus for existing agent identity (`agent_id = paperclip:{agentId}`)
+  2. If found, inject into Paperclip's system prompt
+  3. Sync Paperclip session summaries back to Nexus
+
+### 6.4 Cross-Platform Memory Sharing
+With Nexus as the backend:
+  - Hermes agent and Paperclip agent can share memories via `agent_id: "global"`
+  - A memory saved by Paperclip CEO agent is visible to Hermes
+  - All agents use the same entity graph (entities extracted by Nexus apply universally)
+
+### 6.5 Paperclip Plugin Manifest Update
+**File:** `packages/plugins/plugin-agent-memory/src/manifest.ts`
+
+```typescript
+instanceConfigSchema: instanceConfigSchema.extend({
+  nexusUrl: z.string().optional(),
+  nexusSecret: z.string().optional(),
+  nexusEnabled: z.boolean().optional(),
+}),
+```
+
+---
+
+## EXECUTION ORDER (Updated)
+
+1. Phase 1 — Cost Reduction (batch extraction, low-importance skip, lazy summary)
+2. Phase 6 — Paperclip Nexus Adapter (connect Paperclip agents to Nexus)
+3. Phase 2 — Agent Performance (dedup, priority context, cross-agent sharing)
+4. Phase 5 — Token Optimization (Hermes + OpenClaw agent-side)
+5. Phase 3 — Agent-to-Agent (notes, transfer, registry)
+6. Phase 4 — Architecture (vector index, worker fix, versioning, export)
+

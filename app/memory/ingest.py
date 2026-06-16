@@ -55,6 +55,7 @@ async def save_memory(
                 "memory_id": str(memory.id),
                 "agent_id": req.agent_id,
                 "content": req.content,
+                "importance": importance,
                 "needs_embedding": embedding is None,
                 "needs_classification": req.memory_type is None,
             }

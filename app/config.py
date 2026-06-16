@@ -11,8 +11,10 @@ class Settings(BaseSettings):
 
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
+    deepseek_api_key: Optional[str] = None
+    deepseek_base_url: str = "https://api.deepseek.com/v1"
     embedding_model: str = "text-embedding-3-small"
-    llm_model: str = "gpt-4o-mini"
+    llm_model: str = "deepseek-chat"
     embedding_dims: int = 1536
 
     learning_interval: int = 300

@@ -34,6 +34,19 @@ def _llm():
     return None
 
 
+def _get_llm():
+    """Use DeepSeek for extraction if configured, fall back to OpenAI."""
+    if settings.deepseek_api_key:
+        from openai import AsyncOpenAI
+        return AsyncOpenAI(
+            api_key=settings.deepseek_api_key,
+            base_url=settings.deepseek_base_url
+        )
+    if settings.openai_api_key:
+        from openai import AsyncOpenAI
+        return AsyncOpenAI(api_key=settings.openai_api_key)
+    return None
+
 async def reflect(
     req: MemoryReflectRequest,
     recalled: List[MemoryResult],

@@ -29,15 +29,17 @@ Format as clear prose, 3-6 paragraphs. Be specific and factual."""
 
 
 def _get_llm():
+    """Use DeepSeek for extraction if configured, fall back to OpenAI."""
+    if settings.deepseek_api_key:
+        from openai import AsyncOpenAI
+        return AsyncOpenAI(
+            api_key=settings.deepseek_api_key,
+            base_url=settings.deepseek_base_url
+        )
     if settings.openai_api_key:
         from openai import AsyncOpenAI
         return AsyncOpenAI(api_key=settings.openai_api_key)
-    if settings.anthropic_api_key:
-        from anthropic import AsyncAnthropic
-        return AsyncAnthropic(api_key=settings.anthropic_api_key)
     return None
-
-
 async def synthesize_topic(
     db: AsyncSession,
     topic: str,

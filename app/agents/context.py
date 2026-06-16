@@ -94,6 +94,19 @@ async def get_context(
     )
     entity_count = e_row.scalar() or 0
 
+    # On-demand summary rebuild (lazy — only when context is requested)
+    if agent_row and len(memories) >= 5 and not summary:
+        # Try to build a fresh summary
+        try:
+            from app.memory.extract import _build_summary, _get_llm
+            llm = _get_llm()
+            if llm:
+                summary = await _build_summary(agent_name, str(agent_id), db, llm)
+                if summary:
+                    budget -= len(summary)
+        except Exception:
+            pass
+
     return AgentContextResponse(
         agent_id=agent_name,
         representation=representation or None,

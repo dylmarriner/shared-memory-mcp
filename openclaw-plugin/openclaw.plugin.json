@@ -1,0 +1,67 @@
+{
+  "id": "nexus-memory",
+  "name": "Nexus Memory",
+  "description": "Unified long-term memory via Nexus — recall, lessons, entity graph, and rolling summaries.",
+  "kind": "memory",
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "memory_recall",
+      "memory_store",
+      "memory_forget"
+    ]
+  },
+  "capabilities": {
+    "network": {
+      "allow": [
+        "http://100.93.75.87:7777",
+        "http://100.93.75.87:7777/*",
+        "http://localhost:7777",
+        "http://localhost:7777/*",
+        "http://127.0.0.1:7777",
+        "http://127.0.0.1:7777/*"
+      ]
+    }
+  },
+  "uiHints": {
+    "nexusUrl": {
+      "label": "Nexus URL",
+      "placeholder": "http://100.93.75.87:7777"
+    },
+    "nexusSecret": {
+      "label": "Nexus API Secret",
+      "sensitive": true
+    },
+    "agentId": {
+      "label": "Agent ID",
+      "placeholder": "openclaw"
+    },
+    "autoRecall": {
+      "label": "Auto-Recall",
+      "help": "Expose Nexus recall guidance and tools in the memory prompt."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "nexusUrl": {
+        "type": "string"
+      },
+      "nexusSecret": {
+        "type": "string"
+      },
+      "agentId": {
+        "type": "string"
+      },
+      "autoCapture": {
+        "type": "boolean"
+      },
+      "autoRecall": {
+        "type": "boolean"
+      }
+    }
+  }
+}

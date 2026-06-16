@@ -14,27 +14,23 @@ from app.embeddings import get_embedding
 
 log = logging.getLogger("nexus.memory.extract")
 
-_CLASSIFY_PROMPT = """Classify this memory into exactly one type:
-- world: a general fact or truth about the world (e.g. "Python uses indentation")
-- experience: a specific event that happened (e.g. "user deployed the app on Tuesday")
-- observation: an insight or derived pattern (e.g. "user tends to prefer concise answers")
-- preference: a preference, opinion, or desire (e.g. "user likes dark mode")
-- lesson: a correction, mistake, or lesson learned (e.g. "I was wrong about X, the correct answer is Y")
+_EXTRACT_PROMPT = """Analyze this memory and return ONLY valid JSON:
+{{
+  "type": "world|experience|observation|preference|lesson",
+  "entities": [{{"name": "...", "type": "person|place|organization|concept|technology|project|other"}}],
+  "conclusion": "1-sentence conclusion (omit if not observation/lesson)"
+}}
+
+Guidelines:
+- world: general fact about the world
+- experience: specific event that happened
+- observation: insight or derived pattern
+- preference: preference, opinion, or desire
+- lesson: correction, mistake, or lesson learned
 
 Memory: {content}
 
-Reply with exactly one word."""
-
-_ENTITY_PROMPT = """Extract named entities from this text. Return ONLY a JSON array.
-Each object: {{"name": "...", "type": "person|place|organization|concept|technology|project|other"}}
-Return [] if none found.
-
-Text: {content}"""
-
-_CONCLUSION_PROMPT = """Given this observation or lesson memory, extract a clear, concise conclusion (1 sentence).
-Return only the conclusion text, nothing else.
-
-Memory: {content}"""
+Return ONLY valid JSON."""
 
 _PATTERN_PROMPT = """Analyze these memories and identify any significant patterns or recurring themes.
 Return 2-4 pattern observations as a JSON array of strings.
@@ -60,52 +56,68 @@ Write a dense, useful summary (150-250 words)."""
 
 
 def _get_llm():
+    """Use DeepSeek for extraction if configured, fall back to OpenAI."""
+    if settings.deepseek_api_key:
+        from openai import AsyncOpenAI
+        return AsyncOpenAI(
+            api_key=settings.deepseek_api_key,
+            base_url=settings.deepseek_base_url
+        )
     if settings.openai_api_key:
         from openai import AsyncOpenAI
         return AsyncOpenAI(api_key=settings.openai_api_key)
     return None
+async def _batch_extract(content: str, llm, importance: float = 0.5) -> Dict[str, Any]:
+    """Single LLM call for classification + entity extraction + conclusion."""
+    model = settings.llm_model
 
+    # Low-importance memories: classify only, skip entities/conclusion
+    if importance < 0.4:
+        try:
+            resp = await llm.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": "Classify this as world|experience|observation|preference|lesson. Return EXACTLY one word.\n\n" + content[:1500]}],
+                max_tokens=10,
+                temperature=0,
+                timeout=10,
+            )
+            t = (resp.choices[0].message.content or "").strip().lower().split()[0]
+            return {
+                "memory_type": t if t in ("world", "experience", "observation", "preference", "lesson") else "observation",
+                "entities": [],
+                "conclusion": None,
+            }
+        except Exception as e:
+            log.debug("Fast classify failed: %s", e)
+            return {"memory_type": "observation", "entities": [], "conclusion": None}
 
-async def _classify(content: str, llm) -> str:
+    # Full batch extraction for important memories
     try:
         resp = await llm.chat.completions.create(
-            model=settings.llm_model,
-            messages=[{"role": "user", "content": _CLASSIFY_PROMPT.format(content=content[:2000])}],
-            max_tokens=5,
+            model=model,
+            messages=[{"role": "user", "content": _EXTRACT_PROMPT.format(content=content[:2000])}],
+            max_tokens=500,
             temperature=0,
+            timeout=15,
         )
-        t = resp.choices[0].message.content.strip().lower().split()[0]
-        return t if t in ("world", "experience", "observation", "preference", "lesson") else "observation"
+        raw = (resp.choices[0].message.content or "").strip()
+        log.debug("Batch extract raw response: %s", raw[:200])
+        # Clean response — remove markdown fences if present
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        parsed = json.loads(raw)
+        t = parsed.get("type", "observation")
+        return {
+            "memory_type": t if t in ("world", "experience", "observation", "preference", "lesson") else "observation",
+            "entities": parsed.get("entities", []) if isinstance(parsed.get("entities"), list) else [],
+            "conclusion": parsed.get("conclusion") if isinstance(parsed.get("conclusion"), str) else None,
+        }
+    except json.JSONDecodeError as e:
+        log.warning("Batch extract JSON parse failed: %s. Raw: %s", e, raw[:300])
+        return {"memory_type": "observation", "entities": [], "conclusion": None}
     except Exception as e:
-        log.debug("Classify failed: %s", e)
-        return "observation"
-
-
-async def _extract_entities(content: str, llm) -> List[Dict[str, str]]:
-    try:
-        resp = await llm.chat.completions.create(
-            model=settings.llm_model,
-            messages=[{"role": "user", "content": _ENTITY_PROMPT.format(content=content[:2000])}],
-            max_tokens=300,
-            temperature=0,
-        )
-        parsed = json.loads(resp.choices[0].message.content.strip())
-        return parsed if isinstance(parsed, list) else []
-    except Exception:
-        return []
-
-
-async def _extract_conclusion(content: str, llm) -> Optional[str]:
-    try:
-        resp = await llm.chat.completions.create(
-            model=settings.llm_model,
-            messages=[{"role": "user", "content": _CONCLUSION_PROMPT.format(content=content[:1000])}],
-            max_tokens=100,
-            temperature=0,
-        )
-        return resp.choices[0].message.content.strip()
-    except Exception:
-        return None
+        log.warning("Batch extract failed: %s", e)
+        return {"memory_type": "observation", "entities": [], "conclusion": None}
 
 
 async def _detect_patterns(memories: List[str], llm) -> List[str]:
@@ -181,7 +193,8 @@ async def _build_summary(agent_name: str, agent_id: str, db, llm) -> Optional[st
 
 
 async def _process_job(job: Dict[str, Any], llm, processed_count: list):
-    memory_id = job["memory_id"]
+    memory_id = job.get("memory_id", "unknown")
+    log.info("Processing job: memory_id=%s", memory_id[:12] if memory_id != "unknown" else "unknown")
     content = job["content"]
     agent_id_name = job.get("agent_id")
 
@@ -193,8 +206,14 @@ async def _process_job(job: Dict[str, Any], llm, processed_count: list):
             updates["embedding"] = str(emb)
 
     memory_type = "observation"
+    importance = job.get("importance", 0.5)
+
     if job.get("needs_classification") and llm:
-        memory_type = await _classify(content, llm)
+        log.debug("Running batch extraction for %s", memory_id[:12])
+        result = await _batch_extract(content, llm, importance)
+        memory_type = result["memory_type"]
+        log.debug("Batch extraction result: type=%s, entities=%d, conclusion=%s", 
+                   memory_type, len(result.get("entities", [])), bool(result.get("conclusion")))
         updates["memory_type"] = memory_type
 
     async with SessionLocal() as db:
@@ -213,8 +232,15 @@ async def _process_job(job: Dict[str, Any], llm, processed_count: list):
             agent = agent_row.fetchone()
             agent_uuid = str(agent.id) if agent else None
 
-            # Extract entities
-            entities = await _extract_entities(content, llm)
+            # Batch extract already ran — use results
+            if job.get("needs_classification") and llm:
+                entities = result["entities"]
+                conclusion = result["conclusion"] if memory_type in ("observation", "lesson") else None
+            else:
+                entities = []
+                conclusion = None
+
+            # Store entities
             for ent in entities[:10]:
                 name = (ent.get("name") or "").strip()
                 etype = ent.get("type", "other")
@@ -231,15 +257,13 @@ async def _process_job(job: Dict[str, Any], llm, processed_count: list):
             if agent_uuid:
                 await db.commit()
 
-            # Extract conclusion for observation/lesson types
-            if memory_type in ("observation", "lesson") and agent_uuid:
-                conclusion = await _extract_conclusion(content, llm)
-                if conclusion:
-                    await db.execute(text("""
-                        INSERT INTO conclusions (agent_id, content, conclusion_type)
-                        VALUES (CAST(:aid AS uuid), :content, :ctype)
-                    """), {"aid": agent_uuid, "content": conclusion, "ctype": memory_type})
-                    await db.commit()
+            # Store conclusion
+            if conclusion and agent_uuid:
+                await db.execute(text("""
+                    INSERT INTO conclusions (agent_id, content, conclusion_type)
+                    VALUES (CAST(:aid AS uuid), :content, :ctype)
+                """), {"aid": agent_uuid, "content": conclusion, "ctype": memory_type})
+                await db.commit()
 
             # Auto-represent: check if 10+ new memories since last representation
             if agent_uuid:
@@ -256,51 +280,8 @@ async def _process_job(job: Dict[str, Any], llm, processed_count: list):
                     from app.agents.peer import build_representation
                     await build_representation(db, agent_id_name)
 
-    # Every 20 processed jobs, run pattern detection and summary update
+    # Track processed count for logging
     processed_count[0] += 1
-    if processed_count[0] % 20 == 0 and llm and agent_id_name:
-        async with SessionLocal() as db2:
-            try:
-                # Get recent memories for pattern detection
-                m_rows = await db2.execute(text("""
-                    SELECT content FROM memories m
-                    JOIN agents a ON m.agent_id = a.id
-                    WHERE a.name = :name
-                    ORDER BY m.created_at DESC LIMIT 30
-                """), {"name": agent_id_name})
-                recent = [r.content for r in m_rows.fetchall()]
-                patterns = await _detect_patterns(recent, llm)
-
-                for pattern in patterns:
-                    # Store pattern as observation if not already known
-                    exists = await db2.execute(text("""
-                        SELECT 1 FROM memories m JOIN agents a ON m.agent_id = a.id
-                        WHERE a.name = :name AND LOWER(m.content) LIKE :like
-                        LIMIT 1
-                    """), {"name": agent_id_name, "like": f"%{pattern[:50].lower()}%"})
-                    if not exists.fetchone():
-                        agent_r = await db2.execute(
-                            text("SELECT id FROM agents WHERE name = :name"), {"name": agent_id_name}
-                        )
-                        arow = agent_r.fetchone()
-                        if arow:
-                            emb = await get_embedding(pattern)
-                            await db2.execute(text("""
-                                INSERT INTO memories (agent_id, content, memory_type, importance, embedding)
-                                VALUES (CAST(:aid AS uuid), :content, 'observation', 0.75, :emb)
-                            """), {"aid": str(arow.id), "content": f"[Pattern] {pattern}", "emb": str(emb) if emb else None})
-                            await db2.commit()
-                            log.info("Pattern stored for %s: %s", agent_id_name, pattern[:60])
-
-                # Update rolling summary every 20 jobs
-                agent_r = await db2.execute(
-                    text("SELECT id FROM agents WHERE name = :name"), {"name": agent_id_name}
-                )
-                arow = agent_r.fetchone()
-                if arow:
-                    await _build_summary(agent_id_name, str(arow.id), db2, llm)
-            except Exception as e:
-                log.debug("Background analysis failed: %s", e)
 
     log.debug("Processed %s: type=%s", memory_id[:8], updates.get("memory_type", "unchanged"))
 
@@ -316,11 +297,42 @@ async def run_worker():
 
     redis_client = aioredis.from_url(settings.redis_url)
     processed_count = [0]
+    loop_count = [0]
+
+    # Test Redis connectivity
+    try:
+        import asyncio
+        await redis_client.ping()
+        log.info("Redis connection OK")
+    except Exception as e:
+        log.warning("Redis ping failed: %s", e)
 
     while True:
+        loop_count[0] += 1
         try:
-            item = await redis_client.blpop(["nexus:extract", "nexus:consolidate"], timeout=5)
+            # BLPOP with timeout — catches aioredis timeout quirks gracefully
+            try:
+                item = await redis_client.blpop(["nexus:extract", "nexus:consolidate"], timeout=5)
+            except asyncio.TimeoutError:
+                continue
+            except ConnectionError as e:
+                log.warning("Redis connection error: %s — retrying in 5s", e)
+                await asyncio.sleep(5)
+                continue
+            except OSError as e:
+                log.warning("Redis socket error: %s — retrying in 5s", e)
+                await asyncio.sleep(5)
+                continue
+            except Exception as e:
+                # Catch redis.TimeoutError and similar — harmless, just means no data yet
+                ename = type(e).__name__
+                if "timeout" in str(e).lower() or "Timeout" in ename:
+                    continue
+                raise
+
             if item is None:
+                if loop_count[0] % 12 == 0:
+                    log.debug("Worker heartbeat (loop %d)", loop_count[0])
                 continue
 
             queue, data = item
@@ -334,9 +346,6 @@ async def run_worker():
 
         except asyncio.CancelledError:
             break
-        except ConnectionError as e:
-            log.warning("Redis connection error: %s — retrying in 5s", e)
-            await asyncio.sleep(5)
         except Exception as e:
             log.error("Worker error: %s", e)
             await asyncio.sleep(1)

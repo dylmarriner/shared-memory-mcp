@@ -1,12 +1,16 @@
 """Memory routes — save, recall, reflect."""
 
 import asyncio
+import logging
 from fastapi import APIRouter, Request, Depends
+
+log = logging.getLogger("nexus.routers.memory")
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db, SessionLocal
 from app.models.api import (
     MemorySaveRequest, MemorySaveResponse,
+    MemoryBatchSaveRequest, MemoryBatchSaveResponse,
     MemoryRecallRequest, MemoryRecallResponse,
     MemoryReflectRequest, MemoryReflectResponse,
 )
@@ -32,40 +36,82 @@ async def save(body: MemorySaveRequest, request: Request, db: AsyncSession = Dep
     return await save_memory(db, request.app.state.redis, body)
 
 
+@router.post("/batch", response_model=MemoryBatchSaveResponse)
+async def batch_save(body: MemoryBatchSaveRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    results: list[MemorySaveResponse] = []
+    for item in body.memories:
+        results.append(await save_memory(db, request.app.state.redis, item))
+    return MemoryBatchSaveResponse(
+        results=results,
+        total=len(body.memories),
+        saved=sum(1 for r in results if not r.deduplicated),
+        deduplicated=sum(1 for r in results if r.deduplicated),
+    )
+
+
 @router.post("/recall", response_model=MemoryRecallResponse)
 async def recall(body: MemoryRecallRequest):
+    """Recall memories with a cheaper two-phase strategy.
+
+    Vector + lexical run first. Graph + temporal are only used when the primary
+    searches are sparse, unless the caller explicitly requests only secondary
+    modes.
+    """
     modes = body.search_modes or ["vector", "lexical", "graph", "temporal"]
-
-    tasks = []
     used: list[str] = []
+    lists = []
 
+    primary_tasks = []
+    primary_names = []
     if "vector" in modes:
-        tasks.append(_search_in_own_session(
+        primary_tasks.append(_search_in_own_session(
             vector_search, body.query, body.agent_id, body.memory_types, body.limit * 2
         ))
-        used.append("vector")
+        primary_names.append("vector")
     if "lexical" in modes:
-        tasks.append(_search_in_own_session(
+        primary_tasks.append(_search_in_own_session(
             lexical_search, body.query, body.agent_id, body.memory_types, body.limit * 2
         ))
-        used.append("lexical")
-    if "graph" in modes:
-        tasks.append(_search_in_own_session(
-            graph_search, body.query, body.agent_id, body.limit
-        ))
-        used.append("graph")
-    if "temporal" in modes:
-        tasks.append(_search_in_own_session(
-            temporal_search, body.query, body.agent_id, body.memory_types, body.limit
-        ))
-        used.append("temporal")
+        primary_names.append("lexical")
 
-    raw = await asyncio.gather(*tasks, return_exceptions=True)
-    lists = [r for r in raw if not isinstance(r, Exception) and r]
+    if primary_tasks:
+        raw = await asyncio.gather(*primary_tasks, return_exceptions=True)
+        for name, result in zip(primary_names, raw):
+            if not isinstance(result, Exception):
+                used.append(name)
+                if result:
+                    lists.append(result)
+
     fused = reciprocal_rank_fusion(lists)[: body.limit]
 
+    secondary_requested = [m for m in ("graph", "temporal") if m in modes]
+    should_expand = (not primary_tasks) or len(fused) < body.limit
+    # If primary recall is very sparse, run both secondary modes; if it is close
+    # to enough, run only requested secondaries until we can fill the limit.
+    if secondary_requested and should_expand:
+        secondary_tasks = []
+        secondary_names = []
+        if "graph" in secondary_requested and (len(fused) < max(1, body.limit // 2) or not primary_tasks):
+            secondary_tasks.append(_search_in_own_session(graph_search, body.query, body.agent_id, body.limit))
+            secondary_names.append("graph")
+        if "temporal" in secondary_requested:
+            secondary_tasks.append(_search_in_own_session(
+                temporal_search, body.query, body.agent_id, body.memory_types, body.limit
+            ))
+            secondary_names.append("temporal")
+
+        if secondary_tasks:
+            raw = await asyncio.gather(*secondary_tasks, return_exceptions=True)
+            for name, result in zip(secondary_names, raw):
+                if not isinstance(result, Exception):
+                    used.append(name)
+                    if result:
+                        lists.append(result)
+            fused = reciprocal_rank_fusion(lists)[: body.limit]
+
     if fused:
-        asyncio.create_task(_bump_async([m.id for m in fused]))
+        task = asyncio.create_task(_bump_async([m.id for m in fused]))
+        task.add_done_callback(lambda t: log.warning("bump_access failed: %s", t.exception()) if t.exception() else None)
 
     return MemoryRecallResponse(results=fused, total=len(fused), modes_used=used)
 

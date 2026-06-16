@@ -113,32 +113,52 @@ async def list_agents(db: AsyncSession = Depends(get_db)):
     try:
         rows = await db.execute(text("""
             SELECT
-                a.id, a.name, a.representation,
+                a.id, a.name, a.representation, a.metadata, lm.latest_metadata,
                 COUNT(DISTINCT m.id) AS memory_count,
                 COUNT(DISTINCT e.id) AS entity_count,
                 COUNT(DISTINCT c.id) AS conclusion_count,
                 MAX(m.created_at) AS last_memory_at,
+                GREATEST(MAX(m.created_at), a.created_at) AS last_active,
+                COALESCE((a.metadata->>'session_count')::int, 0) AS session_count,
                 EXISTS(SELECT 1 FROM summaries s WHERE s.agent_id = a.id) AS has_summary
             FROM agents a
             LEFT JOIN memories    m ON m.agent_id = a.id
             LEFT JOIN entities    e ON e.agent_id = a.id
             LEFT JOIN conclusions c ON c.agent_id = a.id
-            GROUP BY a.id
+            LEFT JOIN LATERAL (
+                SELECT m2.metadata AS latest_metadata
+                FROM memories m2
+                WHERE m2.agent_id = a.id
+                ORDER BY m2.created_at DESC
+                LIMIT 1
+            ) lm ON TRUE
+            GROUP BY a.id, lm.latest_metadata
             ORDER BY memory_count DESC
         """))
-        agents = [
-            AgentSummary(
+        agents = []
+        for r in rows.fetchall():
+            metadata = dict(r.metadata or {})
+            latest_metadata = dict(r.latest_metadata or {})
+            device = metadata.get("device") or metadata.get("device_name") or latest_metadata.get("device") or latest_metadata.get("device_name")
+            hostname = metadata.get("hostname") or metadata.get("host") or latest_metadata.get("hostname") or latest_metadata.get("host") or latest_metadata.get("machine")
+            source = metadata.get("source") or metadata.get("client") or latest_metadata.get("source") or latest_metadata.get("client")
+            agents.append(AgentSummary(
                 id=str(r.id),
                 name=r.name,
                 memory_count=r.memory_count or 0,
                 entity_count=r.entity_count or 0,
                 conclusion_count=r.conclusion_count or 0,
                 representation=r.representation,
+                capabilities=list(metadata.get("capabilities") or []),
+                model=metadata.get("model") or latest_metadata.get("model"),
+                device=device,
+                hostname=hostname,
+                source=source,
+                last_active=r.last_active,
+                session_count=r.session_count or 0,
                 last_memory_at=r.last_memory_at,
                 has_summary=bool(r.has_summary),
-            )
-            for r in rows.fetchall()
-        ]
+            ))
         return AgentsListResponse(agents=agents)
     except Exception as e:
         log.error("Agents list failed: %s", e)

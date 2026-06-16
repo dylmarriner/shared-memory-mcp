@@ -297,7 +297,8 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
 @mcp_router.get("/sse")
 async def mcp_sse(request: Request):
     async def stream():
-        yield f"data: {json.dumps({'jsonrpc':'2.0','method':'notifications/initialized','params':{'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'nexus','version':'1.0.0'}}})}\n\n"
+        # Required first event: tell the client where to POST tool calls
+        yield "event: endpoint\ndata: /mcp\n\n"
         while True:
             await asyncio.sleep(15)
             yield ": keepalive\n\n"
@@ -319,7 +320,7 @@ async def mcp_post(request: Request):
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
             "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "nexus", "version": "1.0.0"},
         }}
 
@@ -335,7 +336,9 @@ async def mcp_post(request: Request):
             log.error("Tool %s failed: %s", params.get("name"), e)
             return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32000, "message": str(e)}}
 
-    elif method == "notifications/initialized":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    elif method.startswith("notifications/"):
+        # Notifications must not be responded to per MCP spec
+        from fastapi.responses import Response
+        return Response(status_code=204)
 
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"Unknown: {method}"}}

@@ -48,13 +48,39 @@ async def get_context(
     except Exception:
         pass
 
-    # Conclusions
+    # Conclusions become explicit prompt rules so agents act on them.
     c_rows = await db.execute(
         text("SELECT content FROM conclusions WHERE agent_id = CAST(:id AS uuid) ORDER BY created_at DESC LIMIT 15"),
         {"id": str(agent_id)},
     )
-    conclusions = [r.content for r in c_rows.fetchall()]
+    conclusions = [f"REMEMBER: {r.content}" for r in c_rows.fetchall()]
     budget -= sum(len(c) for c in conclusions)
+
+    # Unread agent-to-agent notes are injected once, then marked read in metadata.
+    note_rows = await db.execute(text("""
+        SELECT m.id, m.content, m.metadata, a.name AS source_agent
+        FROM memories m
+        LEFT JOIN agents a ON a.id = m.agent_id
+        WHERE COALESCE(m.metadata->'tags', '[]'::jsonb) ? 'agent-note'
+          AND (m.metadata->>'target_agent' = :agent_name OR m.metadata->>'target_agent' = :agent_id)
+          AND COALESCE(m.metadata->>'read', 'false') != 'true'
+        ORDER BY m.created_at ASC
+        LIMIT 10
+    """), {"agent_name": agent_name, "agent_id": str(agent_id)})
+    unread_note_ids = []
+    for note in note_rows.fetchall():
+        source = note.source_agent or (note.metadata or {}).get("source_agent") or "unknown"
+        msg = f"📬 Unread message from {source}: {note.content}"
+        conclusions.append(msg)
+        unread_note_ids.append(str(note.id))
+        budget -= len(msg)
+    if unread_note_ids:
+        await db.execute(text("""
+            UPDATE memories
+            SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"read": true}'::jsonb
+            WHERE id = ANY(CAST(:ids AS uuid[]))
+        """), {"ids": unread_note_ids})
+        await db.commit()
 
     # Memories — prioritize lessons and high-importance
     memories: List[MemoryResult] = []
@@ -64,11 +90,19 @@ async def get_context(
                 SELECT id, content, memory_type, importance, access_count, created_at, metadata
                 FROM memories
                 WHERE agent_id = CAST(:id AS uuid)
+                   OR agent_id = (SELECT id FROM agents WHERE name = 'global' LIMIT 1)
                 ORDER BY
-                    CASE memory_type WHEN 'lesson' THEN 0 ELSE 1 END,
+                    CASE memory_type
+                        WHEN 'lesson' THEN 0
+                        WHEN 'preference' THEN 1
+                        WHEN 'observation' THEN 2
+                        WHEN 'world' THEN 3
+                        WHEN 'experience' THEN 4
+                        ELSE 5
+                    END,
                     importance DESC,
                     created_at DESC
-                LIMIT 30
+                LIMIT 40
             """),
             {"id": str(agent_id)},
         )
@@ -81,6 +115,7 @@ async def get_context(
                 score=float(r.importance),
                 memory_type=r.memory_type,
                 agent_id=agent_name,
+                agent_name=agent_name,
                 importance=float(r.importance),
                 access_count=r.access_count,
                 created_at=r.created_at,

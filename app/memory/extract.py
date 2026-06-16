@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 import redis.asyncio as aioredis
@@ -13,6 +14,7 @@ from app.db import SessionLocal
 from app.embeddings import get_embedding
 
 log = logging.getLogger("nexus.memory.extract")
+_WORKER_HEARTBEAT = Path("/tmp/nexus-worker-heartbeat")
 
 _EXTRACT_PROMPT = """Analyze this memory and return ONLY valid JSON:
 {{
@@ -53,6 +55,13 @@ Conclusions:
 {conclusions}
 
 Write a dense, useful summary (150-250 words)."""
+
+
+def _touch_worker_heartbeat() -> None:
+    try:
+        _WORKER_HEARTBEAT.write_text("ok")
+    except Exception:
+        pass
 
 
 def _get_llm():
@@ -303,6 +312,7 @@ async def run_worker():
     try:
         import asyncio
         await redis_client.ping()
+        _touch_worker_heartbeat()
         log.info("Redis connection OK")
     except Exception as e:
         log.warning("Redis ping failed: %s", e)
@@ -310,6 +320,7 @@ async def run_worker():
     while True:
         loop_count[0] += 1
         try:
+            _touch_worker_heartbeat()
             # BLPOP with timeout — catches aioredis timeout quirks gracefully
             try:
                 item = await redis_client.blpop(["nexus:extract", "nexus:consolidate"], timeout=5)

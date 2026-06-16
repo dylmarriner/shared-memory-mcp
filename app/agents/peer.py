@@ -1,6 +1,7 @@
 """Agent peer management — identity, LLM representation, rolling summaries."""
 
 import logging
+import socket
 from typing import Optional
 
 from sqlalchemy import text
@@ -35,8 +36,12 @@ async def get_or_create(db: AsyncSession, name: str) -> dict:
         return {"id": str(row.id), "name": row.name, "representation": row.representation}
 
     await db.execute(
-        text("INSERT INTO agents (name) VALUES (:name) ON CONFLICT (name) DO NOTHING"),
-        {"name": name},
+        text("""
+            INSERT INTO agents (name, metadata)
+            VALUES (:name, CAST(:metadata AS jsonb))
+            ON CONFLICT (name) DO NOTHING
+        """),
+        {"name": name, "metadata": '{"device": "' + socket.gethostname() + '", "source": "nexus-api"}'},
     )
     await db.commit()
 

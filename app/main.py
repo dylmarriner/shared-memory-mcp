@@ -7,12 +7,13 @@ Dashboard: http://100.93.75.87:7777/
 
 import asyncio
 import logging
+import socket
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Depends, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse
 from sqlalchemy import text
 
 from app.config import settings
@@ -39,10 +40,12 @@ async def _run_migrations():
         # Base tables via ORM
         await conn.run_sync(Base.metadata.create_all)
 
-        # Add new columns to memories if upgrading from an older schema
+        # Add new columns if upgrading from an older schema
         for col_sql in [
             "ALTER TABLE memories ADD COLUMN IF NOT EXISTS confirmed_count INT NOT NULL DEFAULT 0",
             "ALTER TABLE memories ADD COLUMN IF NOT EXISTS contradicted_count INT NOT NULL DEFAULT 0",
+            "ALTER TABLE memories ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1",
+            "ALTER TABLE memories ADD COLUMN IF NOT EXISTS superseded_by UUID REFERENCES memories(id) ON DELETE SET NULL",
         ]:
             try:
                 await conn.execute(text(col_sql))
@@ -62,6 +65,29 @@ async def _run_migrations():
         await conn.execute(text(
             "CREATE INDEX IF NOT EXISTS idx_summaries_agent ON summaries(agent_id)"
         ))
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_summaries_agent_time ON summaries(agent_id, created_at DESC)"
+        ))
+
+        for index_sql in [
+            "CREATE INDEX IF NOT EXISTS idx_memories_embedding_hnsw ON memories USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)",
+            "CREATE INDEX IF NOT EXISTS idx_memories_type_priority ON memories(memory_type, importance DESC, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_memories_tags_gin ON memories USING gin ((metadata->'tags'))",
+        ]:
+            try:
+                await conn.execute(text(index_sql))
+            except Exception as e:
+                log.warning("Optional index skipped: %s", e)
+
+        # Backfill basic device metadata so the dashboard can place legacy agents.
+        try:
+            await conn.execute(text("""
+                UPDATE agents
+                SET metadata = COALESCE(metadata, '{}'::jsonb) || CAST(:patch AS jsonb)
+                WHERE NOT (metadata ? 'device') AND name != 'global'
+            """), {"patch": '{"device": "' + socket.gethostname() + '", "source": "nexus-api"}'})
+        except Exception as e:
+            log.warning("Agent device metadata backfill skipped: %s", e)
 
 
 async def _ensure_global_agent():
@@ -83,8 +109,8 @@ async def _learning_loop(redis_client: aioredis.Redis, interval: int):
         await asyncio.sleep(interval)
         try:
             await redis_client.rpush("nexus:consolidate", "1")
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("Learning loop push failed: %s", e)
 
 
 @asynccontextmanager
@@ -120,17 +146,17 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["http://100.93.75.87:7777"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
 def _verify_key(request: Request):
     secret = settings.nexus_secret
-    if not secret or secret == "change-me":
-        return
+    if not secret:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="NEXUS_SECRET not configured")
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing Bearer token")
@@ -144,7 +170,17 @@ app.include_router(search_router,  prefix="/v1/search",  tags=["search"],  depen
 app.include_router(admin_router,   prefix="/v1",         tags=["admin"],   dependencies=[Depends(_verify_key)])
 app.include_router(browse_router,  prefix="/v1/browse",  tags=["browse"],  dependencies=[Depends(_verify_key)])
 app.include_router(stream_router,  prefix="/v1",         tags=["stream"])  # auth handled internally (EventSource can't set headers)
-app.include_router(mcp_router,     prefix="/mcp",        tags=["mcp"])
+app.include_router(mcp_router,     prefix="/mcp",        tags=["mcp"],   dependencies=[Depends(_verify_key)])
+
+
+@app.get("/.well-known/nexus/openapi.json", include_in_schema=False)
+async def nexus_openapi_spec():
+    return FileResponse("integrations/openapi/nexus-memory.openapi.json", media_type="application/json")
+
+
+@app.get("/.well-known/nexus/plugin-manifest.json", include_in_schema=False)
+async def nexus_plugin_manifest():
+    return FileResponse("integrations/plugins/universal-agent-plugin.manifest.json", media_type="application/json")
 
 
 @app.get("/health")
@@ -159,320 +195,107 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nexus Memory Browser</title>
+<title>Nexus Command Deck</title>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:system-ui,-apple-system,sans-serif;background:#080810;color:#c8c8d8;min-height:100vh;display:flex;flex-direction:column}
-header{background:linear-gradient(135deg,#1a0a2e,#0d1117);border-bottom:1px solid #2a1f45;padding:.75rem 1.5rem;display:flex;align-items:center;gap:1rem;flex-shrink:0}
-header h1{color:#a78bfa;font-size:1.2rem;font-weight:700;letter-spacing:-.01em}
-header .sub{color:#555;font-size:.8rem;flex:1}
-.live-badge{background:#1a1a2e;border:1px solid #3b2f6b;border-radius:20px;padding:.25rem .75rem;font-size:.75rem;color:#7c6fa8;display:flex;align-items:center;gap:.4rem}
-.live-dot{width:6px;height:6px;border-radius:50%;background:#22c55e;animation:pulse 2s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
-.stats-bar{background:#0e0e1a;border-bottom:1px solid #1e1e2e;padding:.6rem 1.5rem;display:flex;flex-wrap:wrap;gap:1.5rem;align-items:center;flex-shrink:0}
-.stat{display:flex;flex-direction:column;align-items:center}
-.stat .val{font-size:1.4rem;font-weight:700;color:#a78bfa;line-height:1}
-.stat .lbl{font-size:.7rem;color:#555;text-transform:uppercase;letter-spacing:.05em}
-.type-pills{display:flex;flex-wrap:wrap;gap:.4rem;flex:1}
-.pill{background:#1a1527;border:1px solid #2d2345;border-radius:12px;padding:.2rem .6rem;font-size:.72rem;color:#9580c8;cursor:pointer;transition:all .15s}
-.pill:hover,.pill.active{background:#2d1f50;border-color:#7c3aed;color:#c4b5fd}
-.layout{display:flex;flex:1;overflow:hidden}
-.sidebar{width:200px;border-right:1px solid #1e1e2e;display:flex;flex-direction:column;flex-shrink:0;overflow-y:auto;background:#0a0a14}
-.sidebar h2{font-size:.7rem;color:#444;text-transform:uppercase;letter-spacing:.08em;padding:.75rem 1rem .4rem}
-.agent-item{padding:.5rem 1rem;cursor:pointer;display:flex;justify-content:space-between;align-items:center;border-left:2px solid transparent;transition:all .15s;font-size:.82rem}
-.agent-item:hover{background:#11112a;border-left-color:#4c3a7c}
-.agent-item.active{background:#150e2a;border-left-color:#7c3aed;color:#c4b5fd}
-.agent-count{background:#1a1527;border-radius:10px;padding:.1rem .45rem;font-size:.7rem;color:#666}
-.main{flex:1;display:flex;flex-direction:column;overflow:hidden}
-.search-bar{padding:.75rem 1.25rem;background:#0a0a14;border-bottom:1px solid #1a1a2e;display:flex;gap:.6rem;align-items:center;flex-shrink:0}
-.search-bar input{flex:1;background:#111120;border:1px solid #2a2a3e;border-radius:6px;padding:.45rem .75rem;color:#c8c8d8;font-size:.85rem;outline:none;transition:border-color .15s}
-.search-bar input:focus{border-color:#7c3aed}
-.search-bar select{background:#111120;border:1px solid #2a2a3e;border-radius:6px;padding:.45rem .6rem;color:#c8c8d8;font-size:.82rem;outline:none;cursor:pointer}
-.memories{flex:1;overflow-y:auto;padding:.75rem 1.25rem;display:flex;flex-direction:column;gap:.5rem}
-.mem-card{background:#0f0f1e;border:1px solid #1e1e30;border-radius:8px;padding:.85rem 1rem;transition:border-color .15s;position:relative}
-.mem-card:hover{border-color:#2d1f50}
-.mem-header{display:flex;align-items:center;gap:.5rem;margin-bottom:.45rem;flex-wrap:wrap}
-.type-badge{border-radius:4px;padding:.15rem .5rem;font-size:.7rem;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
-.badge-world{background:#1a2a1a;color:#86efac;border:1px solid #1a3a1a}
-.badge-experience{background:#1a1a2a;color:#93c5fd;border:1px solid #1a1a3a}
-.badge-observation{background:#2a1a2a;color:#d8b4fe;border:1px solid #3a1a3a}
-.badge-preference{background:#2a1a10;color:#fdba74;border:1px solid #3a1a10}
-.badge-lesson{background:#2a0a0a;color:#f87171;border:1px solid #3a0a0a}
-.badge-other{background:#1a1a1a;color:#9ca3af;border:1px solid #2a2a2a}
-.mem-agent{font-size:.72rem;color:#666;flex:1}
-.mem-date{font-size:.7rem;color:#444}
-.mem-content{font-size:.83rem;line-height:1.55;color:#c0c0d0;word-break:break-word}
-.mem-footer{display:flex;gap:1rem;margin-top:.5rem;align-items:center}
-.mem-meta{font-size:.7rem;color:#444;flex:1}
-.imp-bar{display:inline-block;width:50px;height:4px;background:#1a1a2a;border-radius:2px;vertical-align:middle;margin-left:.3rem;overflow:hidden}
-.imp-fill{height:100%;background:#7c3aed;border-radius:2px}
-.del-btn{background:transparent;border:1px solid #2a1a1a;color:#5a2020;border-radius:4px;padding:.15rem .5rem;font-size:.7rem;cursor:pointer;transition:all .15s}
-.del-btn:hover{background:#2a0a0a;color:#f87171;border-color:#5a1a1a}
-.pagination{padding:.6rem 1.25rem;background:#0a0a14;border-top:1px solid #1a1a2e;display:flex;align-items:center;gap:.75rem;justify-content:center;flex-shrink:0}
-.page-btn{background:#111120;border:1px solid #2a2a3e;border-radius:5px;padding:.3rem .8rem;color:#8878b8;font-size:.8rem;cursor:pointer;transition:all .15s}
-.page-btn:hover:not(:disabled){background:#1e1a30;border-color:#5a3a8a;color:#c4b5fd}
-.page-btn:disabled{opacity:.3;cursor:default}
-.page-info{font-size:.78rem;color:#555}
-.ticker{background:#060610;border-top:1px solid #1a1527;padding:.4rem 1.5rem;font-size:.75rem;color:#554d7a;display:flex;align-items:center;gap:.5rem;min-height:28px;flex-shrink:0;overflow:hidden}
-.ticker-event{animation:fadeSlide .4s ease}
-@keyframes fadeSlide{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
-.empty{text-align:center;color:#333;padding:2rem;font-size:.85rem}
-.loading{text-align:center;color:#444;padding:1.5rem;font-size:.8rem}
-::-webkit-scrollbar{width:5px}
-::-webkit-scrollbar-track{background:#080810}
-::-webkit-scrollbar-thumb{background:#2a2040;border-radius:3px}
-::-webkit-scrollbar-thumb:hover{background:#3d3060}
+:root{
+  --void:#02030a;--void2:#070916;--panel:rgba(9,16,34,.72);--panel2:rgba(4,10,24,.86);
+  --line:rgba(102,252,241,.22);--line2:rgba(139,92,246,.24);--cyan:#66fcf1;--cyan2:#21d4fd;
+  --violet:#b967ff;--magenta:#ff3cac;--amber:#ffd166;--green:#63ff9f;--red:#ff5470;
+  --text:#d9fbff;--muted:#6e8c9b;--dim:#395461;--glow:0 0 28px rgba(102,252,241,.22);
+}
+*{box-sizing:border-box} html,body{height:100%} body{margin:0;overflow:hidden;background:radial-gradient(circle at 18% 14%,rgba(33,212,253,.18),transparent 28%),radial-gradient(circle at 82% 8%,rgba(255,60,172,.13),transparent 30%),linear-gradient(135deg,#01020a 0%,#071024 52%,#02030a 100%);color:var(--text);font-family:"Rajdhani","Orbitron","Eurostile",ui-sans-serif,system-ui,sans-serif;letter-spacing:.01em}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;background:linear-gradient(rgba(102,252,241,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(102,252,241,.03) 1px,transparent 1px);background-size:42px 42px;mask-image:radial-gradient(circle at center,#000 0%,transparent 80%);animation:gridDrift 24s linear infinite}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0,rgba(255,255,255,.025) 1px,transparent 1px,transparent 4px);mix-blend-mode:overlay;opacity:.25}
+@keyframes gridDrift{from{transform:translateY(0)}to{transform:translateY(42px)}}
+button,input,select,textarea{font:inherit}button{cursor:pointer}.app{height:100%;display:grid;grid-template-columns:280px 1fr;grid-template-rows:1fr 38px;padding:18px;gap:16px}.shell{position:relative;border:1px solid var(--line);background:linear-gradient(180deg,rgba(6,14,31,.9),rgba(2,5,15,.92));box-shadow:var(--glow),inset 0 0 50px rgba(102,252,241,.035);clip-path:polygon(0 18px,18px 0,100% 0,100% calc(100% - 18px),calc(100% - 18px) 100%,0 100%)}
+.rail{grid-row:1/3;padding:18px;display:flex;flex-direction:column;gap:16px}.brand{padding:18px 14px 22px;border-bottom:1px solid var(--line);position:relative}.brand .kicker{color:var(--cyan);font-size:.72rem;text-transform:uppercase;letter-spacing:.28em}.brand h1{margin:8px 0 0;font-size:2.4rem;line-height:.9;letter-spacing:.08em;text-shadow:0 0 18px rgba(102,252,241,.65)}.brand .sub{color:var(--muted);font-size:.82rem;margin-top:9px}.orb{position:absolute;right:14px;top:18px;width:54px;height:54px;border-radius:50%;border:1px solid var(--cyan);background:radial-gradient(circle,#66fcf1 0 3px,transparent 4px),conic-gradient(from 90deg,transparent,var(--cyan),transparent,var(--violet),transparent);box-shadow:0 0 24px rgba(102,252,241,.35);animation:spin 9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.nav{display:flex;flex-direction:column;gap:8px}.nav button{background:rgba(102,252,241,.035);color:var(--muted);border:1px solid transparent;padding:13px 14px;text-align:left;text-transform:uppercase;letter-spacing:.14em;font-size:.78rem;display:flex;align-items:center;gap:11px;transition:.2s;clip-path:polygon(0 0,calc(100% - 12px) 0,100% 12px,100% 100%,0 100%)}.nav button:hover{border-color:var(--line);color:var(--text);transform:translateX(4px)}.nav button.active{background:linear-gradient(90deg,rgba(102,252,241,.18),rgba(185,103,255,.05));border-color:rgba(102,252,241,.45);color:var(--cyan);box-shadow:inset 3px 0 0 var(--cyan),0 0 22px rgba(102,252,241,.12)}
+.sidePanel{border:1px solid var(--line2);background:rgba(3,8,20,.48);padding:12px;min-height:0;display:flex;flex-direction:column}.sideTitle{font-size:.72rem;color:var(--violet);text-transform:uppercase;letter-spacing:.2em;margin:0 0 10px}.agentList{overflow:auto;display:flex;flex-direction:column;gap:6px}.agent-item{border:1px solid rgba(102,252,241,.11);background:rgba(255,255,255,.025);padding:9px 10px;color:var(--muted);display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center}.agent-item:hover,.agent-item.active{border-color:var(--cyan);color:var(--text);background:rgba(102,252,241,.08)}.agent-count{color:var(--cyan);font-variant-numeric:tabular-nums}.main{min-width:0;display:flex;flex-direction:column;padding:18px;gap:16px}.topbar{display:flex;align-items:center;gap:16px}.titleBlock{flex:1}.titleBlock .eyebrow{color:var(--cyan);letter-spacing:.22em;text-transform:uppercase;font-size:.72rem}.titleBlock h2{margin:4px 0 0;font-size:2rem;letter-spacing:.05em}.status{display:flex;gap:10px;align-items:center;border:1px solid var(--line);background:rgba(102,252,241,.06);padding:10px 12px;color:var(--cyan);text-transform:uppercase;font-size:.75rem;letter-spacing:.12em}.dot{width:9px;height:9px;border-radius:50%;background:var(--green);box-shadow:0 0 18px var(--green);animation:pulse 1.6s ease-in-out infinite}@keyframes pulse{50%{opacity:.45;transform:scale(.75)}}
+.tabs{display:none;min-height:0;flex:1}.tabs.active{display:grid}.overview{grid-template-rows:auto 1fr;gap:16px}.statGrid{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:12px}.stat{position:relative;overflow:hidden;border:1px solid var(--line);background:linear-gradient(135deg,rgba(102,252,241,.1),rgba(185,103,255,.035));padding:16px;min-height:116px}.stat:before{content:"";position:absolute;right:-30px;top:-30px;width:90px;height:90px;border:1px solid rgba(102,252,241,.25);transform:rotate(45deg)}.stat .lbl{color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.2em}.stat .val{font-size:2.4rem;color:var(--text);margin-top:12px;text-shadow:0 0 18px rgba(102,252,241,.35);font-variant-numeric:tabular-nums}.stat .sig{position:absolute;bottom:12px;right:14px;color:var(--dim);font-size:.7rem}.overviewGrid{display:grid;grid-template-columns:1.1fr .9fr;gap:16px;min-height:0}.panel{border:1px solid rgba(102,252,241,.2);background:var(--panel);padding:16px;min-height:0;overflow:hidden;position:relative}.panel h3{margin:0 0 12px;color:var(--cyan);letter-spacing:.16em;text-transform:uppercase;font-size:.82rem}.type-pills{display:flex;flex-wrap:wrap;gap:10px}.pill{border:1px solid rgba(102,252,241,.22);background:rgba(102,252,241,.045);padding:9px 12px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em;font-size:.75rem}.pill.active,.pill:hover{color:var(--cyan);border-color:var(--cyan);box-shadow:0 0 18px rgba(102,252,241,.13)}.scanner{height:100%;min-height:220px;background:radial-gradient(circle at center,rgba(102,252,241,.14),transparent 55%);position:relative;overflow:hidden}.scanner:before{content:"";position:absolute;inset:18%;border:1px solid rgba(102,252,241,.28);border-radius:50%;box-shadow:0 0 35px rgba(102,252,241,.12),inset 0 0 35px rgba(102,252,241,.08)}.scanner:after{content:"";position:absolute;inset:0;background:conic-gradient(from 0deg,transparent 0 70%,rgba(102,252,241,.35));animation:spin 6s linear infinite}.scannerText{position:absolute;inset:auto 18px 18px;color:var(--muted);font-size:.78rem;letter-spacing:.12em;text-transform:uppercase}.vault{grid-template-rows:auto 1fr auto;gap:12px}.tools{display:grid;grid-template-columns:1fr 170px 140px;gap:10px}.field{background:rgba(2,5,14,.72);border:1px solid rgba(102,252,241,.22);color:var(--text);padding:12px 14px;outline:none}.field:focus{border-color:var(--cyan);box-shadow:0 0 18px rgba(102,252,241,.12)}.memories{overflow:auto;display:grid;gap:10px;padding-right:6px}.mem-card{position:relative;border:1px solid rgba(102,252,241,.17);background:linear-gradient(135deg,rgba(5,12,29,.86),rgba(8,5,22,.84));padding:14px 14px 12px;clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px));transition:.18s}.mem-card:hover{border-color:var(--cyan);transform:translateY(-1px);box-shadow:0 0 24px rgba(102,252,241,.13)}.mem-header{display:flex;gap:8px;align-items:center;margin-bottom:9px}.type-badge{border:1px solid currentColor;padding:3px 8px;font-size:.68rem;letter-spacing:.14em;text-transform:uppercase}.badge-world{color:var(--green)}.badge-experience{color:var(--cyan2)}.badge-observation{color:var(--violet)}.badge-preference{color:var(--amber)}.badge-lesson{color:var(--red)}.badge-other{color:var(--muted)}.mem-agent{color:var(--muted);font-size:.78rem;flex:1}.mem-date{color:var(--dim);font-size:.72rem}.mem-content{line-height:1.45;color:#d8f8ff;font-size:.94rem}.mem-footer{display:flex;align-items:center;gap:10px;margin-top:12px}.mem-meta{flex:1;color:var(--dim);font-size:.76rem}.imp-bar{display:inline-block;width:74px;height:5px;background:#08101e;margin-left:6px;vertical-align:middle;border:1px solid rgba(102,252,241,.14)}.imp-fill{display:block;height:100%;background:linear-gradient(90deg,var(--cyan),var(--violet))}.del-btn,.action{border:1px solid rgba(255,84,112,.4);background:rgba(255,84,112,.06);color:#ff8ca0;padding:7px 10px;text-transform:uppercase;letter-spacing:.1em;font-size:.7rem}.action{border-color:rgba(102,252,241,.35);background:rgba(102,252,241,.08);color:var(--cyan)}.action:hover,.del-btn:hover{filter:brightness(1.25);box-shadow:0 0 18px currentColor}.pagination{display:flex;justify-content:center;gap:10px;align-items:center}.page-btn{border:1px solid var(--line);background:rgba(102,252,241,.06);color:var(--cyan);padding:8px 14px}.page-btn:disabled{opacity:.35}.page-info{color:var(--muted);font-size:.8rem}.agentsTab{grid-template-columns:360px 1fr;gap:16px}.agentCards{overflow:auto;display:grid;gap:10px}.agentCard{border:1px solid rgba(185,103,255,.22);background:rgba(9,8,29,.76);padding:13px}.agentCard h4{margin:0;color:var(--text)}.agentMeta{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px;color:var(--muted);font-size:.78rem}.deviceChip{display:inline-flex;align-items:center;gap:6px;border:1px solid rgba(102,252,241,.28);background:rgba(102,252,241,.07);color:var(--cyan);padding:3px 7px;margin-top:7px;font-size:.68rem;text-transform:uppercase;letter-spacing:.1em}.deviceChip.unknown{color:var(--muted);border-color:rgba(110,140,155,.25);background:rgba(110,140,155,.05)}.console{grid-template-rows:auto 1fr;gap:12px}.consoleForm{display:grid;grid-template-columns:1fr 150px;gap:10px}.consoleOut{background:#02040b;border:1px solid rgba(102,252,241,.22);padding:14px;overflow:auto;color:#a7f7f1;font-family:"Share Tech Mono","Courier New",monospace;white-space:pre-wrap}.ticker{grid-column:2;border:1px solid var(--line2);background:rgba(3,6,18,.82);color:var(--muted);padding:9px 12px;overflow:hidden;font-size:.78rem}.ticker-event{color:var(--cyan);animation:slideIn .35s ease}@keyframes slideIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}.empty,.loading{color:var(--muted);text-align:center;padding:30px;border:1px dashed rgba(102,252,241,.18)}::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:#02040b}::-webkit-scrollbar-thumb{background:linear-gradient(var(--cyan),var(--violet));border-radius:8px}@media(max-width:950px){body{overflow:auto}.app{height:auto;min-height:100%;grid-template-columns:1fr;grid-template-rows:auto 1fr auto}.rail{grid-row:auto}.ticker{grid-column:1}.statGrid,.overviewGrid,.agentsTab,.tools,.consoleForm{grid-template-columns:1fr}.tabs.active{display:block}.tabs>*{margin-bottom:12px}}
 </style>
 </head>
 <body>
-<header>
-  <h1>&#129504; Nexus</h1>
-  <span class="sub">Unified agent memory &middot; semantic &middot; lexical &middot; graph &middot; temporal</span>
-  <div class="live-badge"><span class="live-dot"></span><span id="live-count">0 new</span></div>
-</header>
+<div class="app">
+  <aside class="rail shell">
+    <div class="brand"><div class="orb"></div><div class="kicker">Unified Memory Core</div><h1>NEXUS</h1><div class="sub">semantic · lexical · graph · temporal recall matrix</div></div>
+    <nav class="nav">
+      <button class="active" data-tab="overview" onclick="switchTab('overview')">◇ Overview</button>
+      <button data-tab="vault" onclick="switchTab('vault')">▣ Memory Vault</button>
+      <button data-tab="agents" onclick="switchTab('agents')">⌬ Agent Registry</button>
+      <button data-tab="console" onclick="switchTab('console')">⌁ Neural Console</button>
+    </nav>
+    <section class="sidePanel"><h3 class="sideTitle">Agent Channels</h3><div class="agentList" id="agent-list"></div></section>
+  </aside>
 
-<div class="stats-bar">
-  <div class="stat"><span class="val" id="s-memories">&#8230;</span><span class="lbl">Memories</span></div>
-  <div class="stat"><span class="val" id="s-agents">&#8230;</span><span class="lbl">Agents</span></div>
-  <div class="stat"><span class="val" id="s-entities">&#8230;</span><span class="lbl">Entities</span></div>
-  <div class="stat"><span class="val" id="s-conclusions">&#8230;</span><span class="lbl">Conclusions</span></div>
-  <div class="type-pills" id="type-pills"></div>
+  <main class="main shell">
+    <header class="topbar"><div class="titleBlock"><div class="eyebrow" id="tab-eyebrow">Command Overview</div><h2 id="tab-title">Memory Constellation</h2></div><div class="status"><span class="dot"></span><span id="live-count">connecting</span></div></header>
+
+    <section id="tab-overview" class="tabs overview active">
+      <div class="statGrid">
+        <div class="stat"><div class="lbl">Memories</div><div class="val" id="s-memories">…</div><div class="sig">MEM/IDX</div></div>
+        <div class="stat"><div class="lbl">Agents</div><div class="val" id="s-agents">…</div><div class="sig">NODE/LINK</div></div>
+        <div class="stat"><div class="lbl">Entities</div><div class="val" id="s-entities">…</div><div class="sig">GRAPH/ENT</div></div>
+        <div class="stat"><div class="lbl">Rules</div><div class="val" id="s-conclusions">…</div><div class="sig">REMEMBER</div></div>
+      </div>
+      <div class="overviewGrid">
+        <div class="panel"><h3>Memory Type Spectrum</h3><div class="type-pills" id="type-pills"></div></div>
+        <div class="panel scanner"><div class="scannerText">Live Memory Lattice · Awaiting Event Pulse</div></div>
+      </div>
+    </section>
+
+    <section id="tab-vault" class="tabs vault">
+      <div class="tools"><input class="field" type="text" id="search-input" placeholder="Search the memory lattice…"><select class="field" id="type-filter"><option value="">All types</option><option value="world">World</option><option value="experience">Experience</option><option value="observation">Observation</option><option value="preference">Preference</option><option value="lesson">Lesson</option></select><button class="action" onclick="loadMemories()">Scan</button></div>
+      <div class="memories" id="memories"></div>
+      <div class="pagination" id="pagination" style="display:none"><button class="page-btn" id="prev-btn" onclick="changePage(-1)" disabled>← Prev</button><span class="page-info" id="page-info"></span><button class="page-btn" id="next-btn" onclick="changePage(1)">Next →</button></div>
+    </section>
+
+    <section id="tab-agents" class="tabs agentsTab"><div class="panel"><h3>Selected Channel</h3><div id="agent-detail" class="consoleOut">Select an agent channel to inspect.</div></div><div class="agentCards" id="agent-cards"></div></section>
+
+    <section id="tab-console" class="tabs console"><div class="consoleForm"><input class="field" id="recall-query" placeholder="Ask Nexus recall…"><button class="action" onclick="runRecall()">Recall</button></div><pre class="consoleOut" id="console-output">NEXUS:// console online\nType a query and run recall.</pre></section>
+  </main>
+
+  <div class="ticker" id="ticker">⚡ Establishing live telemetry…</div>
 </div>
-
-<div class="layout">
-  <nav class="sidebar">
-    <h2>Agents</h2>
-    <div id="agent-list"></div>
-  </nav>
-
-  <div class="main">
-    <div class="search-bar">
-      <input type="text" id="search-input" placeholder="Search memories&#8230;" />
-      <select id="type-filter">
-        <option value="">All types</option>
-        <option value="world">World</option>
-        <option value="experience">Experience</option>
-        <option value="observation">Observation</option>
-        <option value="preference">Preference</option>
-        <option value="lesson">Lesson</option>
-      </select>
-    </div>
-    <div class="memories" id="memories"></div>
-    <div class="pagination" id="pagination" style="display:none">
-      <button class="page-btn" id="prev-btn" onclick="changePage(-1)" disabled>&#8592; Prev</button>
-      <span class="page-info" id="page-info"></span>
-      <button class="page-btn" id="next-btn" onclick="changePage(1)">Next &#8594;</button>
-    </div>
-  </div>
-</div>
-
-<div class="ticker" id="ticker">&#9889; Connecting to live feed&#8230;</div>
 
 <script>
 const TOKEN = "__NEXUS_TOKEN__";
 const LIMIT = 20;
+let state = { agent:null, type:"", query:"", offset:0, total:0, liveCount:0, agents:[] };
+const tabNames = {overview:["Command Overview","Memory Constellation"],vault:["Memory Vault","Recall Archive"],agents:["Agent Registry","Channel Topology"],console:["Neural Console","Direct Recall Interface"]};
+function apiFetch(path, opts={}){return fetch(path,{...opts,headers:{Authorization:"Bearer "+TOKEN,"Content-Type":"application/json",...(opts.headers||{})}}).then(r=>{if(!r.ok)throw new Error(r.status);return r.json();});}
+function escHtml(s){return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function deviceLabel(a){return a?.device||a?.hostname||a?.source||"Unknown Device";}
+function deviceClass(a){return (a?.device||a?.hostname||a?.source)?"deviceChip":"deviceChip unknown";}
+function switchTab(tab){document.querySelectorAll('.tabs').forEach(e=>e.classList.remove('active'));document.getElementById('tab-'+tab).classList.add('active');document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.getElementById('tab-eyebrow').textContent=tabNames[tab][0];document.getElementById('tab-title').textContent=tabNames[tab][1];if(tab==='vault')loadMemories();if(tab==='agents')renderAgentCards();}
+function typeBadgeClass(t){return ({world:'badge-world',experience:'badge-experience',observation:'badge-observation',preference:'badge-preference',lesson:'badge-lesson'}[t]||'badge-other');}
+function fmtDate(dt){if(!dt)return'';const d=new Date(dt);return d.toLocaleDateString()+" "+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}
+function renderMemory(m){const imp=Math.round((m.importance||0)*100);return `<div class="mem-card" id="mc-${m.id}"><div class="mem-header"><span class="type-badge ${typeBadgeClass(m.memory_type)}">${escHtml(m.memory_type)}</span><span class="mem-agent">${escHtml(m.agent_name||m.agent_id||'?')}</span><span class="mem-date">${fmtDate(m.created_at)}</span></div><div class="mem-content">${escHtml(m.content)}</div><div class="mem-footer"><span class="mem-meta">importance ${imp}% <span class="imp-bar"><span class="imp-fill" style="width:${imp}%"></span></span> · accessed ${m.access_count||0}x ${m.confirmed_count?' · ✓ '+m.confirmed_count:''}${m.contradicted_count?' · ⚠ '+m.contradicted_count:''}</span><button class="del-btn" onclick="deleteMemory('${m.id}')">Delete</button></div></div>`;}
+async function loadMemories(){const el=document.getElementById('memories');el.innerHTML='<div class="loading">Scanning archive…</div>';const params=new URLSearchParams({limit:LIMIT,offset:state.offset});if(state.query)params.set('q',state.query);if(state.agent)params.set('agent',state.agent);if(state.type)params.set('type',state.type);try{const data=await apiFetch('/v1/browse/memories?'+params);state.total=data.total;if(!data.memories.length){el.innerHTML='<div class="empty">No memory signatures found.</div>';document.getElementById('pagination').style.display='none';return;}el.innerHTML=data.memories.map(renderMemory).join('');updatePagination();}catch(e){el.innerHTML='<div class="empty">Archive scan failed: '+escHtml(e.message)+'</div>';}}
+function updatePagination(){const pages=Math.ceil(state.total/LIMIT);const cur=Math.floor(state.offset/LIMIT)+1;const p=document.getElementById('pagination');if(pages<=1){p.style.display='none';return;}p.style.display='flex';document.getElementById('page-info').textContent=`Sector ${cur}/${pages} · ${state.total} records`;document.getElementById('prev-btn').disabled=state.offset===0;document.getElementById('next-btn').disabled=state.offset+LIMIT>=state.total;}
+function changePage(dir){state.offset=Math.max(0,state.offset+dir*LIMIT);loadMemories();}
+async function loadStats(){try{const d=await apiFetch('/v1/browse/stats');document.getElementById('s-memories').textContent=d.total_memories;document.getElementById('s-agents').textContent=d.total_agents;document.getElementById('s-entities').textContent=d.total_entities;document.getElementById('s-conclusions').textContent=d.total_conclusions;document.getElementById('type-pills').innerHTML=(d.by_type||[]).map(t=>`<span class="pill${state.type===t.memory_type?' active':''}" onclick="filterType('${t.memory_type}')">${escHtml(t.memory_type)} <b>${t.count}</b></span>`).join('');}catch(e){}}
+async function loadAgents(){try{const d=await apiFetch('/v1/browse/agents');state.agents=d.agents||[];const all=`<div class="agent-item${!state.agent?' active':''}" onclick="filterAgent(null)"><span>All channels</span><span class="agent-count">Σ</span></div>`;document.getElementById('agent-list').innerHTML=all+state.agents.map(a=>`<div class="agent-item${state.agent===a.name?' active':''}" onclick="filterAgent('${escHtml(a.name)}')"><span title="${escHtml(a.name)}"><span>${escHtml(a.name.length>18?a.name.slice(0,18)+'…':a.name)}</span><br><span class="${deviceClass(a)}">⌁ ${escHtml(deviceLabel(a))}</span></span><span class="agent-count">${a.memory_count}</span></div>`).join('');renderAgentCards();}catch(e){}}
+function renderAgentCards(){const el=document.getElementById('agent-cards');if(!el)return;el.innerHTML=(state.agents||[]).map(a=>`<article class="agentCard" onclick="showAgent('${escHtml(a.name)}')"><h4>${escHtml(a.name)}</h4><div class="${deviceClass(a)}">⌁ ${escHtml(deviceLabel(a))}</div><div class="agentMeta"><span>mem ${a.memory_count}</span><span>ent ${a.entity_count}</span><span>rules ${a.conclusion_count}</span><span>sessions ${a.session_count||0}</span><span>host ${escHtml(a.hostname||'unknown')}</span><span>source ${escHtml(a.source||'unknown')}</span><span>model ${escHtml(a.model||'unknown')}</span><span>${fmtDate(a.last_active)}</span></div></article>`).join('')||'<div class="empty">No agents registered.</div>';}
+function showAgent(name){const a=state.agents.find(x=>x.name===name);document.getElementById('agent-detail').textContent=a?`AGENT: ${a.name}
+DEVICE: ${deviceLabel(a)}
+HOST: ${a.hostname||'unknown'}
+SOURCE: ${a.source||'unknown'}
+MODEL: ${a.model||'unknown'}
+MEMORIES: ${a.memory_count}
+ENTITIES: ${a.entity_count}
+RULES: ${a.conclusion_count}
+LAST ACTIVE: ${fmtDate(a.last_active)}
 
-let state = {
-  agent: null,
-  type: "",
-  query: "",
-  offset: 0,
-  total: 0,
-  liveCount: 0,
-};
-
-function apiFetch(path, opts = {}) {
-  return fetch(path, {
-    ...opts,
-    headers: { Authorization: "Bearer " + TOKEN, "Content-Type": "application/json", ...(opts.headers || {}) }
-  }).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
-}
-
-function typeBadgeClass(t) {
-  const m = { world: "badge-world", experience: "badge-experience", observation: "badge-observation", preference: "badge-preference", lesson: "badge-lesson" };
-  return m[t] || "badge-other";
-}
-
-function fmtDate(dt) {
-  if (!dt) return "";
-  const d = new Date(dt);
-  return d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function renderMemory(m) {
-  const imp = Math.round(m.importance * 100);
-  return `<div class="mem-card" id="mc-${m.id}">
-    <div class="mem-header">
-      <span class="type-badge ${typeBadgeClass(m.memory_type)}">${m.memory_type}</span>
-      <span class="mem-agent">${m.agent_name || "?"}</span>
-      <span class="mem-date">${fmtDate(m.created_at)}</span>
-    </div>
-    <div class="mem-content">${escHtml(m.content)}</div>
-    <div class="mem-footer">
-      <span class="mem-meta">
-        importance: ${imp}%<span class="imp-bar"><span class="imp-fill" style="width:${imp}%"></span></span>
-        &nbsp;accessed: ${m.access_count}x
-        ${m.confirmed_count ? " &nbsp;&#10003; " + m.confirmed_count : ""}
-        ${m.contradicted_count ? " &nbsp;&#9888; " + m.contradicted_count : ""}
-      </span>
-      <button class="del-btn" onclick="deleteMemory('${m.id}')">Delete</button>
-    </div>
-  </div>`;
-}
-
-function escHtml(s) {
-  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
-}
-
-async function loadMemories() {
-  const container = document.getElementById("memories");
-  container.innerHTML = '<div class="loading">Loading&#8230;</div>';
-  const params = new URLSearchParams({ limit: LIMIT, offset: state.offset });
-  if (state.query) params.set("q", state.query);
-  if (state.agent) params.set("agent", state.agent);
-  if (state.type) params.set("type", state.type);
-  try {
-    const data = await apiFetch("/v1/browse/memories?" + params);
-    state.total = data.total;
-    if (!data.memories.length) {
-      container.innerHTML = '<div class="empty">No memories found.</div>';
-      document.getElementById("pagination").style.display = "none";
-      return;
-    }
-    container.innerHTML = data.memories.map(renderMemory).join("");
-    updatePagination();
-  } catch(e) {
-    container.innerHTML = '<div class="empty">Error loading memories.</div>';
-  }
-}
-
-function updatePagination() {
-  const pages = Math.ceil(state.total / LIMIT);
-  const current = Math.floor(state.offset / LIMIT) + 1;
-  const pag = document.getElementById("pagination");
-  if (pages <= 1) { pag.style.display = "none"; return; }
-  pag.style.display = "flex";
-  document.getElementById("page-info").textContent = `Page ${current} of ${pages} (${state.total} total)`;
-  document.getElementById("prev-btn").disabled = state.offset === 0;
-  document.getElementById("next-btn").disabled = state.offset + LIMIT >= state.total;
-}
-
-function changePage(dir) {
-  state.offset = Math.max(0, state.offset + dir * LIMIT);
-  loadMemories();
-}
-
-async function loadStats() {
-  try {
-    const data = await apiFetch("/v1/browse/stats");
-    document.getElementById("s-memories").textContent = data.total_memories;
-    document.getElementById("s-agents").textContent = data.total_agents;
-    document.getElementById("s-entities").textContent = data.total_entities;
-    document.getElementById("s-conclusions").textContent = data.total_conclusions;
-    const pills = document.getElementById("type-pills");
-    pills.innerHTML = (data.by_type || []).map(t =>
-      `<span class="pill${state.type === t.memory_type ? " active" : ""}" onclick="filterType('${t.memory_type}')">${t.memory_type} <b>${t.count}</b></span>`
-    ).join("");
-  } catch(e) {}
-}
-
-async function loadAgents() {
-  try {
-    const data = await apiFetch("/v1/browse/agents");
-    const list = document.getElementById("agent-list");
-    const allItem = `<div class="agent-item${!state.agent ? " active" : ""}" onclick="filterAgent(null)">
-      <span>All agents</span>
-    </div>`;
-    const items = (data.agents || []).map(a =>
-      `<div class="agent-item${state.agent === a.name ? " active" : ""}" onclick="filterAgent('${escHtml(a.name)}')">
-        <span title="${a.name}">${a.name.length > 12 ? a.name.slice(0,12)+"…" : a.name}</span>
-        <span class="agent-count">${a.memory_count}</span>
-      </div>`
-    ).join("");
-    list.innerHTML = allItem + items;
-  } catch(e) {}
-}
-
-function filterAgent(name) {
-  state.agent = name;
-  state.offset = 0;
-  loadAll();
-}
-
-function filterType(type) {
-  state.type = state.type === type ? "" : type;
-  document.getElementById("type-filter").value = state.type;
-  state.offset = 0;
-  loadAll();
-}
-
-async function deleteMemory(id) {
-  if (!confirm("Delete this memory?")) return;
-  try {
-    await apiFetch("/v1/browse/memories/" + id, { method: "DELETE" });
-    document.getElementById("mc-" + id)?.remove();
-    loadStats();
-  } catch(e) {
-    alert("Delete failed: " + e.message);
-  }
-}
-
-function loadAll() {
-  loadStats();
-  loadAgents();
-  loadMemories();
-}
-
-// Search debounce
-let searchTimer;
-document.getElementById("search-input").addEventListener("input", e => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    state.query = e.target.value.trim();
-    state.offset = 0;
-    loadMemories();
-  }, 350);
-});
-
-document.getElementById("type-filter").addEventListener("change", e => {
-  state.type = e.target.value;
-  state.offset = 0;
-  loadAll();
-});
-
-// SSE live feed
-function connectSSE() {
-  const ticker = document.getElementById("ticker");
-  const es = new EventSource("/v1/stream?" + new URLSearchParams({ Authorization: "Bearer " + TOKEN }));
-
-  es.addEventListener("connected", () => {
-    ticker.innerHTML = "&#9889; Live feed connected";
-  });
-
-  es.addEventListener("memory", e => {
-    const data = JSON.parse(e.data);
-    state.liveCount++;
-    document.getElementById("live-count").textContent = state.liveCount + " new";
-    ticker.innerHTML = `<span class="ticker-event">&#9889; [${data.memory_type}] <b>${escHtml((data.agent_name||"?")}:</b> ${escHtml((data.content||"").slice(0,120))}</span>`;
-    if (state.offset === 0 && !state.query && !state.type && !state.agent) {
-      loadMemories();
-    }
-    loadStats();
-  });
-
-  es.onerror = () => {
-    ticker.innerHTML = "&#9889; Live feed disconnected — reconnecting&#8230;";
-    es.close();
-    setTimeout(connectSSE, 5000);
-  };
-}
-
-// Initial load
-loadAll();
-connectSSE();
-
-// Periodic refresh
-setInterval(loadAll, 30000);
+RAW:
+${JSON.stringify(a,null,2)}`:'No channel selected.';}
+function filterAgent(name){state.agent=name;state.offset=0;loadAgents();loadMemories();showAgent(name);switchTab('vault');}
+function filterType(type){state.type=state.type===type?'':type;document.getElementById('type-filter').value=state.type;state.offset=0;loadStats();loadMemories();switchTab('vault');}
+async function deleteMemory(id){if(!confirm('Purge this memory record?'))return;try{await apiFetch('/v1/browse/memories/'+id,{method:'DELETE'});document.getElementById('mc-'+id)?.remove();loadStats();loadAgents();}catch(e){alert('Delete failed: '+e.message);}}
+async function runRecall(){const q=document.getElementById('recall-query').value.trim();if(!q)return;const out=document.getElementById('console-output');out.textContent='NEXUS:// recalling…';try{const d=await apiFetch('/v1/memory/recall',{method:'POST',body:JSON.stringify({query:q,agent_id:state.agent,limit:8})});out.textContent='NEXUS:// recall complete\\nModes: '+d.modes_used.join(', ')+'\\n\\n'+d.results.map((m,i)=>`${i+1}. [${m.memory_type}] score=${Number(m.score||0).toFixed(3)}\\n${m.content}`).join('\\n\\n');}catch(e){out.textContent='NEXUS:// recall failed '+e.message;}}
+let searchTimer;document.getElementById('search-input').addEventListener('input',e=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{state.query=e.target.value.trim();state.offset=0;loadMemories();},300);});document.getElementById('type-filter').addEventListener('change',e=>{state.type=e.target.value;state.offset=0;loadStats();loadMemories();});
+function connectSSE(){const ticker=document.getElementById('ticker');const es=new EventSource('/v1/stream?'+new URLSearchParams({Authorization:'Bearer '+TOKEN}));es.addEventListener('connected',()=>{ticker.innerHTML='⚡ Live telemetry connected';document.getElementById('live-count').textContent='connected';});es.addEventListener('memory',e=>{const d=JSON.parse(e.data);state.liveCount++;document.getElementById('live-count').textContent=state.liveCount+' new';ticker.innerHTML=`<span class="ticker-event">⚡ [${escHtml(d.memory_type||'memory')}] <b>${escHtml(d.agent_name||'?')}:</b> ${escHtml((d.content||'').slice(0,140))}</span>`;if(state.offset===0&&!state.query&&!state.type&&!state.agent)loadMemories();loadStats();loadAgents();});es.onerror=()=>{ticker.innerHTML='⚡ telemetry interrupted — reconnecting…';document.getElementById('live-count').textContent='reconnecting';es.close();setTimeout(connectSSE,5000);};}
+function loadAll(){loadStats();loadAgents();loadMemories();}
+loadAll();connectSSE();setInterval(loadAll,30000);
 </script>
 </body>
 </html>
@@ -480,7 +303,8 @@ setInterval(loadAll, 30000);
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-async def dashboard():
+async def dashboard(request: Request):
+    _verify_key(request)
     token = settings.nexus_secret or ""
     html = _DASHBOARD_HTML.replace("__NEXUS_TOKEN__", token)
     return HTMLResponse(content=html)

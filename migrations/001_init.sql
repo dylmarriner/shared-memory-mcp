@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS memories (
     access_count INT NOT NULL DEFAULT 0,
     accessed_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    metadata     JSONB NOT NULL DEFAULT '{}'
+    metadata     JSONB NOT NULL DEFAULT '{}',
+    version      INT NOT NULL DEFAULT 1,
+    superseded_by UUID REFERENCES memories(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS entities (
@@ -66,3 +68,6 @@ CREATE INDEX IF NOT EXISTS idx_entities_name        ON entities USING gin(name g
 CREATE INDEX IF NOT EXISTS idx_conclusions_agent    ON conclusions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_relations_from       ON relations(from_entity_id);
 CREATE INDEX IF NOT EXISTS idx_relations_to         ON relations(to_entity_id);
+
+CREATE INDEX IF NOT EXISTS idx_memories_tags_gin ON memories USING gin ((metadata->'tags'));
+CREATE INDEX IF NOT EXISTS idx_memories_type_priority ON memories(memory_type, importance DESC, created_at DESC);

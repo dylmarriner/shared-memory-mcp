@@ -1,0 +1,30 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Runtime / data
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.tmp
+.clean_shutdown
+
+# Docker volumes (if mounted locally)
+data/
+
+# IDE
+.idea/
+.vscode/
+*.swp

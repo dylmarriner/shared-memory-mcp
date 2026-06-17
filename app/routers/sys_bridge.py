@@ -1,4 +1,4 @@
-"""BrainSync router — search, save, sync, bridge-proxy, task-state endpoints."""
+"""Nexus sys_core router — search, save, sync, bridge-proxy, task-state endpoints."""
 
 import logging
 from typing import Any, Optional
@@ -6,42 +6,42 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.integrations import brainsync as bs
+from app.integrations import sys_bridge as bs
 from app.memory.ingest import save_memory
 from app.models.api import MemorySaveRequest
 from app.db import SessionLocal
 
-log = logging.getLogger("nexus.routers.brainsync")
+log = logging.getLogger("nexus.routers.sys_bridge")
 router = APIRouter()
 
 
-class BrainSyncSearchRequest(BaseModel):
+class NexusSearchRequest(BaseModel):
     query: str
     project: str = "development1"
     limit: int = Field(default=10, ge=1, le=50)
     mode: str = Field(default="semantic", description="semantic | fulltext | both")
 
 
-class BrainSyncSaveRequest(BaseModel):
+class NexusSaveRequest(BaseModel):
     title: str
     content: str
     project: str = "development1"
     category: str = "how-it-works"
 
 
-class BrainSyncSyncRequest(BaseModel):
+class NexusSyncRequest(BaseModel):
     project: str = "development1"
     agent_id: str = "default"
     limit: int = Field(default=100, ge=1, le=500)
 
 
 @router.get("/health")
-async def brainsync_health():
+async def nexus_sys_health():
     return await bs.health()
 
 
 @router.post("/search")
-async def brainsync_search(body: BrainSyncSearchRequest):
+async def nexus_search(body: NexusSearchRequest):
     try:
         if body.mode == "fulltext":
             results = await bs.fulltext_search(body.query, body.project, body.limit)
@@ -64,45 +64,45 @@ async def brainsync_search(body: BrainSyncSearchRequest):
             results = await bs.search(body.query, body.project, body.limit)
         return {"results": results, "total": len(results), "project": body.project}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 @router.post("/save")
-async def brainsync_save(body: BrainSyncSaveRequest):
+async def nexus_save(body: NexusSaveRequest):
     try:
         result = await bs.save(body.title, body.content, body.project, body.category)
         return result
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 @router.get("/context/{project}")
-async def brainsync_context(project: str):
+async def nexus_context(project: str):
     try:
         return await bs.get_context(project)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 @router.get("/gotchas/{project}")
-async def brainsync_gotchas(project: str):
+async def nexus_gotchas(project: str):
     try:
         return {"results": await bs.get_gotchas(project), "project": project}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 @router.get("/conventions/{project}")
-async def brainsync_conventions(project: str):
+async def nexus_conventions(project: str):
     try:
         return {"results": await bs.get_conventions(project), "project": project}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 @router.post("/sync")
-async def brainsync_sync(body: BrainSyncSyncRequest, request: Request):
-    """Pull BrainSync observations → Nexus memories for an agent."""
+async def nexus_sync(body: NexusSyncRequest, request: Request):
+    """Pull Nexus sys observationservations → Nexus memories for an agent."""
     try:
         observations = await bs.search("", body.project, body.limit)
         if not observations:
@@ -110,7 +110,7 @@ async def brainsync_sync(body: BrainSyncSyncRequest, request: Request):
             ctx = await bs.get_context(body.project)
             observations = ctx.get("recent_observations", []) or ctx.get("observations", [])
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
     saved, skipped = 0, 0
     redis = getattr(request.app.state, "redis", None)
@@ -130,8 +130,8 @@ async def brainsync_sync(body: BrainSyncSyncRequest, request: Request):
                     agent_id=body.agent_id,
                     memory_type=bs.to_nexus_memory_type(category),
                     importance=min(1.0, float(obs.get("importance", 0.5))),
-                    tags=list(obs.get("tags", [])) + ["brainsync", f"project:{body.project}"],
-                    metadata={"brainsync_id": str(obs.get("id", "")), "brainsync_project": body.project, "category": category},
+                    tags=list(obs.get("tags", [])) + ["nexus-sys", f"project:{body.project}"],
+                    metadata={"nexus_sys_id": str(obs.get("id", "")), "nexus_sys_project": body.project, "category": category},
                 ))
                 saved += 1
             except Exception as e:
@@ -149,12 +149,12 @@ class BridgeCallRequest(BaseModel):
 
 @router.post("/bridge")
 async def bridge_call(body: BridgeCallRequest):
-    """Proxy a raw tool call to the BrainSync bridge subprocess (for filesystem tools)."""
+    """Proxy a raw tool call to the Nexus bridge subprocess (for filesystem tools)."""
     try:
         result = await bs._call(body.tool, body.project, body.args)
         return {"result": result}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+        raise HTTPException(status_code=502, detail=f"Nexus bridge error: {e}")
 
 
 class TaskStateRequest(BaseModel):

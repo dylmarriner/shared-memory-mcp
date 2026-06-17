@@ -58,13 +58,13 @@ services:
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
       LEARNING_INTERVAL: ${LEARNING_INTERVAL:-300}
-      BRAINSYNC_BRIDGE_URL: http://brainsync-bridge:7778
+      NEXUS_BRIDGE_URL: http://nexus-bridge:7778
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      brainsync-bridge:
+      nexus-bridge:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:7777/health || exit 1"]
@@ -74,17 +74,17 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  brainsync-bridge:
+  nexus-bridge:
     image: node:22-alpine
-    command: node /app/scripts/brainsync-bridge.mjs
+    command: node /app/scripts/sys-bridge.mjs
     volumes:
       - .:/app:ro
-      - /home/kubuntux/.bsync_core:/root/.bsync_core:ro
+      - /home/kubuntux/.bsync_core:/root/.nexus_core:ro
       - /home/kubuntux/.windsurf/extensions:/root/.windsurf/extensions:ro
     environment:
       BRIDGE_PORT: "7778"
-      BSYNC_CORE_DIR: /root/.bsync_core
-      BSYNC_EXT_JS: /root/.windsurf/extensions/dawoodahmad.brainsync-3.0.12-universal/dist/mcp-server.js
+      NEXUS_CORE_DIR: /root/.nexus_core
+      NEXUS_EXT_JS: /root/.windsurf/extensions/dawoodahmad.brainsync-3.0.12-universal/dist/mcp-server.js
     ports:
       - "127.0.0.1:7778:7778"
     healthcheck:

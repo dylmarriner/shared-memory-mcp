@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * BrainSync HTTP Bridge
- * Wraps the BrainSync stdio MCP server and exposes it as a simple HTTP API.
+ * Nexus sys Bridge
+ * Wraps the sys MCP server and exposes it as a simple HTTP API.
  *
  * POST /call  { project, tool, args }  →  { result } | { error }
  * GET  /health                          →  { ok, projects }
@@ -15,8 +15,8 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 
 const PORT = parseInt(process.env.BRIDGE_PORT ?? "7778");
-const BSYNC_CORE_DIR = process.env.BSYNC_CORE_DIR ?? `${process.env.HOME}/.bsync_core`;
-const BSYNC_EXT_JS = process.env.BSYNC_EXT_JS ??
+const NEXUS_CORE_DIR = process.env.NEXUS_CORE_DIR ?? `${process.env.HOME}/.nexus_core`;
+const NEXUS_EXT_JS = process.env.NEXUS_EXT_JS ??
   `${process.env.HOME}/.windsurf/extensions/dawoodahmad.brainsync-3.0.12-universal/dist/mcp-server.js`;
 const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
@@ -25,12 +25,12 @@ const IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const pool = new Map(); // project → { proc, pending, idleTimer }
 
 function getEnvFile(project) {
-  return path.join(BSYNC_CORE_DIR, project, "mcp-secret-env.json");
+  return path.join(NEXUS_CORE_DIR, project, "mcp-secret-env.json");
 }
 
 function listProjects() {
   try {
-    const pj = JSON.parse(readFileSync(path.join(BSYNC_CORE_DIR, "projects.json"), "utf8"));
+    const pj = JSON.parse(readFileSync(path.join(NEXUS_CORE_DIR, "projects.json"), "utf8"));
     return [...new Set(Object.values(pj))];
   } catch {
     return [];
@@ -40,9 +40,9 @@ function listProjects() {
 function spawnWorker(project) {
   const envFile = getEnvFile(project);
   if (!existsSync(envFile)) throw new Error(`No env file for project: ${project}`);
-  if (!existsSync(BSYNC_EXT_JS)) throw new Error(`BrainSync MCP server not found: ${BSYNC_EXT_JS}`);
+  if (!existsSync(NEXUS_EXT_JS)) throw new Error(`Nexus MCP server not found: ${NEXUS_EXT_JS}`);
 
-  const proc = spawn("node", [BSYNC_EXT_JS], {
+  const proc = spawn("node", [NEXUS_EXT_JS], {
     env: { ...process.env, BRAINSYNC_ENV_FILE: envFile },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -65,7 +65,7 @@ function spawnWorker(project) {
   });
 
   proc.on("exit", () => {
-    for (const [, cb] of state.pending) cb(new Error("BrainSync process exited"));
+    for (const [, cb] of state.pending) cb(new Error("Nexus process exited"));
     pool.delete(project);
   });
 
@@ -73,7 +73,7 @@ function spawnWorker(project) {
   send(state, "initialize", {
     protocolVersion: "2024-11-05",
     capabilities: {},
-    clientInfo: { name: "nexus-bridge", version: "1.0" },
+    clientInfo: { name: "nexus-sys", version: "1.0" },
   }).catch(() => {});
 
   return state;
@@ -155,9 +155,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`BrainSync bridge listening on :${PORT}`);
-  console.log(`  Core dir: ${BSYNC_CORE_DIR}`);
-  console.log(`  MCP ext:  ${BSYNC_EXT_JS}`);
+  console.log(`Nexus bridge listening on :${PORT}`);
+  console.log(`  Core dir: ${NEXUS_CORE_DIR}`);
+  console.log(`  MCP ext:  ${NEXUS_EXT_JS}`);
   console.log(`  Projects: ${listProjects().join(", ") || "(none)"}`);
 });
 

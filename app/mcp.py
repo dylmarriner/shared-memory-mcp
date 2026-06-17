@@ -160,12 +160,12 @@ TOOLS = [
             "required": ["agent_id"],
         },
     },
-    # ── BrainSync-compatible sys_core_* tools ─────────────────────────────────
-    # These are the same tool names BrainSync uses so any BrainSync-aware agent
+    # ── sys_core-compatible sys_core_* tools ─────────────────────────────────
+    # These are the same tool names Nexus uses so any Nexus-aware agent
     # works natively against Nexus without reconfiguration.
     # Memory tools (01-09) run natively in Nexus Postgres.
     # Graph tools (10-13) run natively in Nexus Postgres.
-    # Filesystem tools (15-23, 28, 31) proxy to the BrainSync bridge subprocess.
+    # Filesystem tools (15-23, 28, 31) proxy to the Nexus bridge subprocess.
     {
         "name": "sys_core_01",
         "description": "Search project memory for relevant observations. (Nexus: semantic vector search)",
@@ -560,7 +560,7 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
             r.raise_for_status()
             return r.json()["reflection"]
 
-        # ── sys_core_* tools (BrainSync-compatible) ───────────────────────────
+        # ── sys_core_* tools (sys_core-compatible) ───────────────────────────
 
         elif tool == "sys_core_01":
             project = args.get("project", "development1")
@@ -806,10 +806,10 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
         elif tool in ("sys_core_15", "sys_core_16", "sys_core_17", "sys_core_18",
                       "sys_core_19", "sys_core_20", "sys_core_21", "sys_core_22",
                       "sys_core_23", "sys_core_28", "sys_core_31"):
-            # Filesystem/host tools — proxy to BrainSync bridge subprocess
+            # Filesystem/host tools — proxy to Nexus bridge subprocess
             project = args.get("project", "development1")
             bridge_args = {k: v for k, v in args.items() if k != "project"}
-            r = await client.post(f"{base}/v1/brainsync/bridge", json={
+            r = await client.post(f"{base}/v1/sys/bridge", json={
                 "project": project, "tool": tool, "args": bridge_args,
             }, headers=headers)
             r.raise_for_status()
@@ -828,7 +828,7 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
             # Store in Redis with timestamp key
             key = f"backup:{project}:{int(_time.time())}"
             # We can't directly set Redis from here; store via the bridge taskstate hack
-            r2 = await client.put(f"{base}/v1/brainsync/taskstate/__backup_{project}",
+            r2 = await client.put(f"{base}/v1/sys/taskstate/__backup_{project}",
                                   json={"state": key + "|" + data[:100_000]}, headers=headers)
             return f"Backup created: key={key} | {len(data)} chars exported"
 
@@ -837,7 +837,7 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
 
         elif tool == "sys_core_26":
             project = args.get("project", "development1")
-            r = await client.get(f"{base}/v1/brainsync/taskstate/__backup_{project}", headers=headers)
+            r = await client.get(f"{base}/v1/sys/taskstate/__backup_{project}", headers=headers)
             if r.status_code == 200:
                 state = r.json().get("state", "")
                 key = state.split("|")[0] if "|" in state else ""
@@ -860,14 +860,14 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
 
         elif tool == "sys_core_29":
             project = args.get("project", "development1")
-            r = await client.put(f"{base}/v1/brainsync/taskstate/{project}",
+            r = await client.put(f"{base}/v1/sys/taskstate/{project}",
                                  json={"state": args.get("state", "")}, headers=headers)
             r.raise_for_status()
             return f"Task state saved for project '{project}'"
 
         elif tool == "sys_core_30":
             project = args.get("project", "development1")
-            r = await client.get(f"{base}/v1/brainsync/taskstate/{project}", headers=headers)
+            r = await client.get(f"{base}/v1/sys/taskstate/{project}", headers=headers)
             r.raise_for_status()
             d = r.json()
             state = d.get("state", "")

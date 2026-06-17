@@ -1,9 +1,9 @@
-"""BrainSync integration — async client for the BrainSync HTTP bridge.
+"""Nexus sys_core integration — async client for the Nexus sys bridge.
 
-The bridge (scripts/brainsync-bridge.mjs) must be running and accessible at
-BRAINSYNC_BRIDGE_URL (default: http://brainsync-bridge:7778).
+The bridge (scripts/sys-bridge.mjs) must be running and accessible at
+NEXUS_BRIDGE_URL (default: http://sys-bridge:7778).
 
-BrainSync category → Nexus memory_type mapping:
+sys_core category → Nexus memory_type mapping:
   what-changed / discovery  → experience
   problem-fix / gotcha      → lesson
   decision / trade-off      → world
@@ -18,11 +18,11 @@ from typing import Any, Optional
 
 import httpx
 
-log = logging.getLogger("nexus.brainsync")
+log = logging.getLogger("nexus.sys_bridge")
 
-BRIDGE_URL = os.environ.get("BRAINSYNC_BRIDGE_URL", "http://brainsync-bridge:7778")
+BRIDGE_URL = os.environ.get("NEXUS_BRIDGE_URL", "http://sys-bridge:7778")
 
-# BrainSync category → Nexus memory_type
+# sys_core category → Nexus memory_type
 CATEGORY_MAP: dict[str, str] = {
     "what-changed":  "experience",
     "discovery":     "experience",
@@ -35,7 +35,7 @@ CATEGORY_MAP: dict[str, str] = {
     "tool-pattern":  "experience",
 }
 
-# Nexus memory_type → BrainSync category
+# Nexus memory_type → sys_core category
 MEMORY_TYPE_MAP: dict[str, str] = {
     "world":       "how-it-works",
     "experience":  "what-changed",
@@ -54,7 +54,7 @@ async def _call(tool: str, project: str, args: dict[str, Any]) -> dict[str, Any]
         resp.raise_for_status()
         data = resp.json()
         if "error" in data:
-            raise RuntimeError(f"BrainSync error: {data['error']}")
+            raise RuntimeError(f"Nexus bridge error: {data['error']}")
         return data.get("result", {})
 
 
@@ -68,13 +68,13 @@ async def health() -> dict[str, Any]:
 
 
 async def search(query: str, project: str, limit: int = 10) -> list[dict]:
-    """Semantic search across a BrainSync project."""
+    """Semantic search across a Nexus project."""
     result = await _call("sys_core_01", project, {"query": query, "limit": limit})
     return _normalize_observations(result)
 
 
 async def fulltext_search(query: str, project: str, limit: int = 10) -> list[dict]:
-    """Full-text keyword search across a BrainSync project."""
+    """Full-text keyword search across a Nexus project."""
     result = await _call("sys_core_05", project, {"query": query, "limit": limit})
     return _normalize_observations(result)
 
@@ -85,7 +85,7 @@ async def save(
     project: str,
     category: str = "how-it-works",
 ) -> dict[str, Any]:
-    """Save an observation to BrainSync with conflict detection."""
+    """Save an observation to Nexus with conflict detection."""
     return await _call("sys_core_02", project, {
         "title": title,
         "content": content,
@@ -94,7 +94,7 @@ async def save(
 
 
 async def get_context(project: str) -> dict[str, Any]:
-    """Get active project context from BrainSync."""
+    """Get active project context from Nexus."""
     return await _call("sys_core_14", project, {})
 
 
@@ -116,7 +116,7 @@ async def get_stats(project: str) -> dict[str, Any]:
 
 
 def _normalize_observations(raw: Any) -> list[dict]:
-    """Normalise varied BrainSync response shapes into a flat list."""
+    """Normalise varied Nexus response shapes into a flat list."""
     if isinstance(raw, list):
         return raw
     if isinstance(raw, dict):
@@ -133,5 +133,5 @@ def to_nexus_memory_type(category: str) -> str:
     return CATEGORY_MAP.get(category, "observation")
 
 
-def to_brainsync_category(memory_type: Optional[str]) -> str:
+def to_nexus_category(memory_type: Optional[str]) -> str:
     return MEMORY_TYPE_MAP.get(memory_type or "observation", "how-it-works")

@@ -1,12 +1,13 @@
-"""Memory routes — save, recall, reflect."""
+"""Memory routes — save, recall, reflect, delete."""
 
 import asyncio
 import logging
-from fastapi import APIRouter, Request, Depends
+from fastapi import APIRouter, HTTPException, Request, Depends
 
 log = logging.getLogger("nexus.routers.memory")
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sqlalchemy import text
 from app.db import get_db, SessionLocal
 from app.models.api import (
     MemorySaveRequest, MemorySaveResponse,
@@ -135,3 +136,16 @@ async def reflect_endpoint(body: MemoryReflectRequest):
         all_results.extend(lex)
     fused = reciprocal_rank_fusion([all_results])[:15]
     return await do_reflect(body, fused)
+
+
+@router.delete("/{memory_id}")
+async def delete_memory(memory_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        text("DELETE FROM memories WHERE id = :id RETURNING id"),
+        {"id": memory_id},
+    )
+    row = result.fetchone()
+    await db.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    return {"deleted": str(row.id)}

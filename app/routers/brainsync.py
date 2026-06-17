@@ -1,7 +1,7 @@
-"""BrainSync router — search, save, sync endpoints."""
+"""BrainSync router — search, save, sync, bridge-proxy, task-state endpoints."""
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -139,3 +139,43 @@ async def brainsync_sync(body: BrainSyncSyncRequest, request: Request):
                 skipped += 1
 
     return {"saved": saved, "skipped": skipped, "project": body.project, "agent_id": body.agent_id}
+
+
+class BridgeCallRequest(BaseModel):
+    project: str = "development1"
+    tool: str
+    args: dict[str, Any] = {}
+
+
+@router.post("/bridge")
+async def bridge_call(body: BridgeCallRequest):
+    """Proxy a raw tool call to the BrainSync bridge subprocess (for filesystem tools)."""
+    try:
+        result = await bs._call(body.tool, body.project, body.args)
+        return {"result": result}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"BrainSync bridge error: {e}")
+
+
+class TaskStateRequest(BaseModel):
+    state: str
+
+
+@router.put("/taskstate/{project}")
+async def save_task_state(project: str, body: TaskStateRequest, request: Request):
+    """Persist task state/checklist to Redis keyed by project."""
+    redis = getattr(request.app.state, "redis", None)
+    if not redis:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    await redis.hset("nexus:taskstate", project, body.state)
+    return {"saved": True, "project": project}
+
+
+@router.get("/taskstate/{project}")
+async def get_task_state(project: str, request: Request):
+    """Retrieve last saved task state for a project."""
+    redis = getattr(request.app.state, "redis", None)
+    if not redis:
+        raise HTTPException(status_code=503, detail="Redis not available")
+    state = await redis.hget("nexus:taskstate", project)
+    return {"state": state or "", "project": project}

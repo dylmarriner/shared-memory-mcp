@@ -1,5 +1,6 @@
-"""Agent routes — context and learning."""
+"""Agent routes — context, learning, knowledge graph."""
 
+import uuid
 from typing import Optional
 from fastapi import APIRouter, Request, Depends, Query
 from sqlalchemy import text
@@ -89,3 +90,147 @@ async def transfer_agent_knowledge(
         transferred=len(transferred_ids),
         memory_ids=transferred_ids,
     )
+
+
+@router.post("/{agent_id}/entities")
+async def upsert_entities(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Create knowledge graph entities (skips existing names)."""
+    await get_or_create(db, agent_id)
+    agent_row = await db.execute(text("SELECT id FROM agents WHERE name = :n"), {"n": agent_id})
+    aid = agent_row.scalar()
+    created = []
+    for ent in body.get("entities", []):
+        name = ent.get("name", "").strip()
+        if not name:
+            continue
+        result = await db.execute(text("""
+            INSERT INTO entities (name, entity_type, agent_id)
+            VALUES (:name, :etype, :aid)
+            ON CONFLICT DO NOTHING
+            RETURNING id
+        """), {"name": name, "etype": ent.get("entityType", ""), "aid": aid})
+        row = result.fetchone()
+        if row:
+            created.append({"name": name, "id": str(row.id)})
+    await db.commit()
+    return {"created": len(created), "entities": created}
+
+
+@router.post("/{agent_id}/relations")
+async def upsert_relations(agent_id: str, body: dict, db: AsyncSession = Depends(get_db)):
+    """Create knowledge graph relations (skips duplicates)."""
+    await get_or_create(db, agent_id)
+    agent_row = await db.execute(text("SELECT id FROM agents WHERE name = :n"), {"n": agent_id})
+    aid = agent_row.scalar()
+    created = 0
+    for rel in body.get("relations", []):
+        frm = rel.get("from", "").strip()
+        to = rel.get("to", "").strip()
+        rtype = rel.get("relationType", "").strip()
+        if not (frm and to and rtype):
+            continue
+        # Ensure both entities exist
+        for ename in (frm, to):
+            await db.execute(text("""
+                INSERT INTO entities (name, entity_type, agent_id)
+                VALUES (:name, 'unknown', :aid)
+                ON CONFLICT DO NOTHING
+            """), {"name": ename, "aid": aid})
+        fe = await db.execute(text("SELECT id FROM entities WHERE name = :n AND agent_id = :aid"), {"n": frm, "aid": aid})
+        te = await db.execute(text("SELECT id FROM entities WHERE name = :n AND agent_id = :aid"), {"n": to, "aid": aid})
+        fid = fe.scalar()
+        tid = te.scalar()
+        if fid and tid:
+            await db.execute(text("""
+                INSERT INTO relations (from_entity_id, to_entity_id, relation_type)
+                VALUES (:fid, :tid, :rtype)
+                ON CONFLICT DO NOTHING
+            """), {"fid": fid, "tid": tid, "rtype": rtype})
+            created += 1
+    await db.commit()
+    return {"created": created}
+
+
+@router.get("/{agent_id}/entities")
+async def get_entities(agent_id: str, names: str = Query(default=""), db: AsyncSession = Depends(get_db)):
+    """Retrieve entities by name list (comma-separated)."""
+    name_list = [n.strip() for n in names.split(",") if n.strip()]
+    if not name_list:
+        rows = await db.execute(text("""
+            SELECT e.name, e.entity_type,
+                   array_agg(DISTINCT r.relation_type || '->' || te.name) FILTER (WHERE te.name IS NOT NULL) as relations
+            FROM entities e
+            JOIN agents a ON a.id = e.agent_id AND a.name = :agent_id
+            LEFT JOIN relations r ON r.from_entity_id = e.id
+            LEFT JOIN entities te ON te.id = r.to_entity_id
+            GROUP BY e.name, e.entity_type
+            LIMIT 100
+        """), {"agent_id": agent_id})
+    else:
+        rows = await db.execute(text("""
+            SELECT e.name, e.entity_type,
+                   array_agg(DISTINCT r.relation_type || '->' || te.name) FILTER (WHERE te.name IS NOT NULL) as relations
+            FROM entities e
+            JOIN agents a ON a.id = e.agent_id AND a.name = :agent_id
+            LEFT JOIN relations r ON r.from_entity_id = e.id
+            LEFT JOIN entities te ON te.id = r.to_entity_id
+            WHERE e.name = ANY(:names)
+            GROUP BY e.name, e.entity_type
+        """), {"agent_id": agent_id, "names": name_list})
+    result = []
+    for row in rows.fetchall():
+        result.append({
+            "name": row.name,
+            "entityType": row.entity_type,
+            "relations": [r for r in (row.relations or []) if r],
+        })
+    return {"entities": result}
+
+
+@router.get("/{agent_id}/blast-radius")
+async def blast_radius(
+    agent_id: str,
+    files: str = Query(default=""),
+    max_depth: int = Query(default=2, ge=1, le=5),
+    db: AsyncSession = Depends(get_db),
+):
+    """Find all entities impacted by changed files via BFS relation traversal."""
+    file_list = [f.strip() for f in files.split(",") if f.strip()]
+    if not file_list:
+        return {"impacted": [], "depth": 0}
+    # Seed: entities whose name matches any changed file (by path component)
+    seeds = []
+    for fname in file_list:
+        basename = fname.split("/")[-1]
+        rows = await db.execute(text("""
+            SELECT e.id, e.name FROM entities e
+            JOIN agents a ON a.id = e.agent_id AND a.name = :agent_id
+            WHERE e.name ILIKE :pat OR e.name ILIKE :base
+        """), {"agent_id": agent_id, "pat": f"%{fname}%", "base": f"%{basename}%"})
+        seeds.extend(rows.fetchall())
+
+    visited = {str(r.id): r.name for r in seeds}
+    frontier = list(visited.keys())
+    depth = 0
+    while frontier and depth < max_depth:
+        placeholders = ",".join(f"'{eid}'" for eid in frontier)
+        rows = await db.execute(text(f"""
+            SELECT DISTINCT e.id::text, e.name, r.relation_type
+            FROM relations r
+            JOIN entities e ON e.id = r.to_entity_id
+            WHERE r.from_entity_id::text IN ({placeholders})
+            AND r.to_entity_id::text != ALL(ARRAY[{','.join(f"'{k}'" for k in visited)}])
+        """))
+        new_frontier = []
+        for row in rows.fetchall():
+            if row.id not in visited:
+                visited[row.id] = row.name
+                new_frontier.append(row.id)
+        frontier = new_frontier
+        depth += 1
+
+    return {
+        "changed_files": file_list,
+        "impacted": [{"id": k, "name": v} for k, v in visited.items()],
+        "depth_reached": depth,
+    }

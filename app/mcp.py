@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time as _time
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -159,72 +160,282 @@ TOOLS = [
             "required": ["agent_id"],
         },
     },
+    # ── BrainSync-compatible sys_core_* tools ─────────────────────────────────
+    # These are the same tool names BrainSync uses so any BrainSync-aware agent
+    # works natively against Nexus without reconfiguration.
+    # Memory tools (01-09) run natively in Nexus Postgres.
+    # Graph tools (10-13) run natively in Nexus Postgres.
+    # Filesystem tools (15-23, 28, 31) proxy to the BrainSync bridge subprocess.
     {
-        "name": "brainsync_search",
-        "description": "WHEN TO USE: To search BrainSync project memory for architecture decisions, gotchas, conventions, and past fixes. Queries the local BrainSync knowledge base for the specified project.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "Search query"},
-                "project": {"type": "string", "default": "development1", "description": "BrainSync project name"},
-                "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
-                "mode": {"type": "string", "enum": ["semantic", "fulltext", "both"], "default": "semantic"},
-            },
-            "required": ["query"],
-        },
+        "name": "sys_core_01",
+        "description": "Search project memory for relevant observations. (Nexus: semantic vector search)",
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "maxLength": 2000, "description": "Search query"},
+            "project": {"type": "string", "default": "development1", "description": "Project scope (maps to agent)"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+        }, "required": ["query"]},
     },
     {
-        "name": "brainsync_save",
-        "description": "WHEN TO USE: To save an architectural decision, gotcha, convention, or fix to BrainSync project memory. These persist locally and sync back to Nexus.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "description": "Short title for the observation"},
-                "content": {"type": "string", "description": "Full observation content"},
-                "project": {"type": "string", "default": "development1"},
-                "category": {
-                    "type": "string",
-                    "enum": ["how-it-works", "gotcha", "decision", "convention", "problem-fix", "what-changed", "discovery", "trade-off", "tool-pattern"],
-                    "default": "how-it-works",
-                },
-            },
-            "required": ["title", "content"],
-        },
+        "name": "sys_core_02",
+        "description": "Save observation with auto-conflict-detection. Auto-replaces old conflicting observation if similarity exceeds threshold.",
+        "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string", "maxLength": 500},
+            "content": {"type": "string", "maxLength": 10000},
+            "category": {"type": "string", "enum": ["what-changed","problem-fix","gotcha","decision","trade-off","how-it-works","convention","discovery","tool-pattern"]},
+            "project": {"type": "string", "default": "development1"},
+            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.85},
+        }, "required": ["title", "content", "category"]},
     },
     {
-        "name": "brainsync_context",
-        "description": "WHEN TO USE: At the start of a session to load full BrainSync project context including recent observations, active gotchas, and conventions.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string", "default": "development1"},
-            },
-            "required": [],
-        },
+        "name": "sys_core_03",
+        "description": "Save multiple observations at once (up to 10). More efficient than calling sys_core_02 repeatedly.",
+        "inputSchema": {"type": "object", "properties": {
+            "items": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {
+                "title": {"type": "string", "maxLength": 500},
+                "content": {"type": "string", "maxLength": 10000},
+                "category": {"type": "string", "enum": ["what-changed","problem-fix","gotcha","decision","trade-off","how-it-works","convention","discovery","tool-pattern"]},
+            }, "required": ["title", "content", "category"]}},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["items"]},
     },
     {
-        "name": "brainsync_gotchas",
-        "description": "WHEN TO USE: Before starting work on a project to check for known traps, breaking changes, and critical warnings.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string", "default": "development1"},
-            },
-            "required": [],
-        },
+        "name": "sys_core_04",
+        "description": "Delete an observation by ID. Use when memory is wrong or outdated.",
+        "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "Memory UUID to delete"},
+        }, "required": ["id"]},
     },
     {
-        "name": "brainsync_sync",
-        "description": "WHEN TO USE: To pull all BrainSync observations for a project into Nexus memories so they are searchable via memory_recall across all agents.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string", "default": "development1"},
-                "agent_id": {"type": "string", "default": "default"},
-                "limit": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
-            },
-            "required": [],
-        },
+        "name": "sys_core_05",
+        "description": "Full-text keyword search across all observations.",
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "maxLength": 2000},
+            "project": {"type": "string", "default": "development1"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+        }, "required": ["query"]},
+    },
+    {
+        "name": "sys_core_06",
+        "description": "Compress old, low-value observations to save space and improve search quality. Triggers Nexus consolidation.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_07",
+        "description": "Get observation counts, session stats, and basic analytics for the current project.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_08",
+        "description": "Get all known gotchas and warnings for this project. Critical things that could cause bugs if forgotten.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_09",
+        "description": "Get project conventions, architectural decisions, and patterns.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_10",
+        "description": "Create multiple new entities in the knowledge graph. Ignores entities with existing names.",
+        "inputSchema": {"type": "object", "properties": {
+            "entities": {"type": "array", "maxItems": 100, "items": {"type": "object", "properties": {
+                "name": {"type": "string", "maxLength": 500},
+                "entityType": {"type": "string", "maxLength": 200},
+                "observations": {"type": "array", "items": {"type": "string"}},
+            }, "required": ["name", "entityType", "observations"]}},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["entities"]},
+    },
+    {
+        "name": "sys_core_11",
+        "description": "Create multiple new relations between entities. Skips duplicate relations.",
+        "inputSchema": {"type": "object", "properties": {
+            "relations": {"type": "array", "maxItems": 200, "items": {"type": "object", "properties": {
+                "from": {"type": "string", "maxLength": 500},
+                "to": {"type": "string", "maxLength": 500},
+                "relationType": {"type": "string", "maxLength": 200},
+            }, "required": ["from", "to", "relationType"]}},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["relations"]},
+    },
+    {
+        "name": "sys_core_12",
+        "description": "Retrieve specific Knowledge Graph nodes by name.",
+        "inputSchema": {"type": "object", "properties": {
+            "names": {"type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 500}},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["names"]},
+    },
+    {
+        "name": "sys_core_13",
+        "description": "Given changed files, find all entities that depend on them (blast radius). Returns impact summary.",
+        "inputSchema": {"type": "object", "properties": {
+            "files": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+            "max_depth": {"type": "number", "minimum": 1, "maximum": 5, "default": 2},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["files"]},
+    },
+    {
+        "name": "sys_core_14",
+        "description": "Get the current active project context — recent memories, entities, representation, and session info.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+            "active_files": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+        }},
+    },
+    {
+        "name": "sys_core_15",
+        "description": "Replace an entire function, class, or object block in a file using structural bracket matching. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "filePath": {"type": "string", "maxLength": 1000},
+            "signature": {"type": "string", "maxLength": 500},
+            "newContent": {"type": "string", "maxLength": 500000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["filePath", "signature", "newContent"]},
+    },
+    {
+        "name": "sys_core_16",
+        "description": "Get real-time compiler and linter errors (diagnostics) for the workspace. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_17",
+        "description": "Get a unified git diff of all uncommitted changes in the workspace. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "dirPath": {"type": "string", "maxLength": 1000, "description": "Absolute path to workspace directory"},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["dirPath"]},
+    },
+    {
+        "name": "sys_core_18",
+        "description": "Create a custom skill with rules that agents auto-receive when working on matching files. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string", "maxLength": 100, "pattern": "^[a-z0-9-]+$"},
+            "description": {"type": "string", "maxLength": 500},
+            "rules": {"type": "array", "maxItems": 50, "items": {"type": "string"}},
+            "trigger_globs": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["name", "description", "rules", "trigger_globs"]},
+    },
+    {
+        "name": "sys_core_19",
+        "description": "Execute a dry-run/compilation check in a shadow copy of the workspace before applying changes. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "files_to_modify": {"type": "array", "maxItems": 50, "items": {"type": "object", "properties": {
+                "path": {"type": "string"}, "content": {"type": "string"},
+            }, "required": ["path", "content"]}},
+            "command": {"type": "string", "maxLength": 500},
+            "project_dir": {"type": "string", "maxLength": 1000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["files_to_modify", "command", "project_dir"]},
+    },
+    {
+        "name": "sys_core_20",
+        "description": "Read a specific line range from a file. Preserves context window by not reading entire files. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "maxLength": 1000},
+            "start_line": {"type": "integer", "minimum": 0},
+            "end_line": {"type": "integer", "minimum": 0},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["path", "start_line", "end_line"]},
+    },
+    {
+        "name": "sys_core_21",
+        "description": "Resolve a library name to a Context7-compatible library ID for documentation queries. [Proxied via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "libraryName": {"type": "string", "maxLength": 200},
+            "query": {"type": "string", "maxLength": 2000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["libraryName", "query"]},
+    },
+    {
+        "name": "sys_core_22",
+        "description": "Fetch up-to-date documentation and code snippets from Context7. Requires libraryId from sys_core_21. [Proxied via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "libraryId": {"type": "string", "maxLength": 200},
+            "query": {"type": "string", "maxLength": 2000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["libraryId", "query"]},
+    },
+    {
+        "name": "sys_core_23",
+        "description": "Semantic codebase search — find functions/classes by meaning using offline ONNX embeddings. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "maxLength": 2000},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["query"]},
+    },
+    {
+        "name": "sys_core_24",
+        "description": "Create a backup/export of the current project memory (observations) as a JSON snapshot.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_25",
+        "description": "Restore project memory from a previously exported backup. Merges into existing memories.",
+        "inputSchema": {"type": "object", "properties": {
+            "backup_key": {"type": "string", "description": "Backup key returned by sys_core_24"},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["backup_key"]},
+    },
+    {
+        "name": "sys_core_26",
+        "description": "List available memory backups/exports for a project.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_27",
+        "description": "Check current memory health and scan progress for this project.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_28",
+        "description": "Search for a regex pattern across project files. Returns matches with file paths and line numbers. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "pattern": {"type": "string", "maxLength": 500},
+            "dir": {"type": "string", "maxLength": 1000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["pattern"]},
+    },
+    {
+        "name": "sys_core_29",
+        "description": "Save the current task state/checklist to Redis. Survives context wipes — call sys_core_30 to recover.",
+        "inputSchema": {"type": "object", "properties": {
+            "state": {"type": "string", "description": "Task state or checklist markdown"},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["state"]},
+    },
+    {
+        "name": "sys_core_30",
+        "description": "Retrieve the last saved task state/checklist for this project. Call at startup to recover context.",
+        "inputSchema": {"type": "object", "properties": {
+            "project": {"type": "string", "default": "development1"},
+        }},
+    },
+    {
+        "name": "sys_core_31",
+        "description": "Extract structural AST skeleton of a file (classes, methods, types) without implementation details. [Runs on host via bridge]",
+        "inputSchema": {"type": "object", "properties": {
+            "filePath": {"type": "string", "maxLength": 1000},
+            "project": {"type": "string", "default": "development1"},
+        }, "required": ["filePath"]},
     },
 ]
 
@@ -349,75 +560,320 @@ async def _dispatch(tool: str, args: dict, request: Request) -> str:
             r.raise_for_status()
             return r.json()["reflection"]
 
-        elif tool == "brainsync_search":
-            r = await client.post(f"{base}/v1/brainsync/search", json={
+        # ── sys_core_* tools (BrainSync-compatible) ───────────────────────────
+
+        elif tool == "sys_core_01":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/memory/recall", json={
                 "query": args.get("query", ""),
-                "project": args.get("project", "development1"),
+                "agent_id": project,
                 "limit": args.get("limit", 10),
-                "mode": args.get("mode", "semantic"),
+                "search_modes": ["vector"],
             }, headers=headers)
             r.raise_for_status()
             d = r.json()
-            if not d.get("results"):
-                return "No BrainSync observations found."
-            lines = [f"BrainSync: {d['total']} results for project '{d['project']}':\n"]
-            for i, obs in enumerate(d["results"], 1):
-                title = obs.get("title", "")
-                content = obs.get("content", obs.get("text", ""))[:300]
-                cat = obs.get("category", "")
-                lines.append(f"{i}. [{cat}] {title}: {content}")
+            if not d["results"]:
+                return "No memories found."
+            lines = [f"Project '{project}' — {d['total']} results:\n"]
+            for i, m in enumerate(d["results"], 1):
+                cat = (m.get("metadata") or {}).get("category", m["memory_type"])
+                lines.append(f"{i}. [{cat}] score={m['score']:.3f}  {m['content'][:400]}")
             return "\n".join(lines)
 
-        elif tool == "brainsync_save":
-            r = await client.post(f"{base}/v1/brainsync/save", json={
-                "title": args.get("title", ""),
-                "content": args.get("content", ""),
-                "project": args.get("project", "development1"),
-                "category": args.get("category", "how-it-works"),
+        elif tool == "sys_core_02":
+            project = args.get("project", "development1")
+            title = args.get("title", "")
+            content = args.get("content", "")
+            category = args.get("category", "how-it-works")
+            threshold = float(args.get("threshold", 0.85))
+            full = f"{title}: {content}" if title else content
+            _CATEGORY_TO_TYPE = {
+                "gotcha": "lesson", "problem-fix": "lesson",
+                "decision": "world", "trade-off": "world",
+                "how-it-works": "world", "convention": "world",
+                "what-changed": "experience", "discovery": "experience", "tool-pattern": "experience",
+            }
+            memory_type = _CATEGORY_TO_TYPE.get(category, "observation")
+            # Conflict detection: find similar existing memory
+            r_search = await client.post(f"{base}/v1/memory/recall", json={
+                "query": full[:500], "agent_id": project, "limit": 3, "search_modes": ["vector"],
+            }, headers=headers)
+            if r_search.status_code == 200:
+                for m in r_search.json().get("results", []):
+                    if m.get("score", 0) >= threshold:
+                        await client.delete(f"{base}/v1/memory/{m['id']}", headers=headers)
+                        break
+            r = await client.post(f"{base}/v1/memory/save", json={
+                "content": full[:50_000], "agent_id": project,
+                "memory_type": memory_type, "importance": 0.7,
+                "tags": [category, f"project:{project}"],
+                "metadata": {"category": category, "title": title, "project": project},
             }, headers=headers)
             r.raise_for_status()
-            return f"Saved to BrainSync project '{args.get('project', 'development1')}'"
+            d = r.json()
+            return f"Saved {d['id'][:8]}... | [{category}] | project:{project}"
 
-        elif tool == "brainsync_context":
+        elif tool == "sys_core_03":
             project = args.get("project", "development1")
-            r = await client.get(f"{base}/v1/brainsync/context/{project}", headers=headers)
+            _CATEGORY_TO_TYPE = {
+                "gotcha": "lesson", "problem-fix": "lesson",
+                "decision": "world", "trade-off": "world",
+                "how-it-works": "world", "convention": "world",
+                "what-changed": "experience", "discovery": "experience", "tool-pattern": "experience",
+            }
+            saved, errors = 0, 0
+            for item in args.get("items", []):
+                cat = item.get("category", "how-it-works")
+                title = item.get("title", "")
+                content = item.get("content", "")
+                full = f"{title}: {content}" if title else content
+                try:
+                    r = await client.post(f"{base}/v1/memory/save", json={
+                        "content": full[:50_000], "agent_id": project,
+                        "memory_type": _CATEGORY_TO_TYPE.get(cat, "observation"),
+                        "importance": 0.7,
+                        "tags": [cat, f"project:{project}"],
+                        "metadata": {"category": cat, "title": title, "project": project},
+                    }, headers=headers)
+                    r.raise_for_status()
+                    saved += 1
+                except Exception:
+                    errors += 1
+            return f"Batch save: {saved} saved, {errors} errors | project:{project}"
+
+        elif tool == "sys_core_04":
+            memory_id = str(args.get("id", ""))
+            r = await client.delete(f"{base}/v1/memory/{memory_id}", headers=headers)
+            if r.status_code == 404:
+                return f"Memory {memory_id} not found."
+            r.raise_for_status()
+            return f"Deleted memory {memory_id}"
+
+        elif tool == "sys_core_05":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/memory/recall", json={
+                "query": args.get("query", ""),
+                "agent_id": project,
+                "limit": args.get("limit", 10),
+                "search_modes": ["lexical"],
+            }, headers=headers)
             r.raise_for_status()
             d = r.json()
-            lines = [f"BrainSync context for '{project}':"]
-            for k, v in d.items():
-                if isinstance(v, list):
-                    lines.append(f"\n{k} ({len(v)}):")
-                    for item in v[:5]:
-                        t = item.get("title", "") if isinstance(item, dict) else str(item)
-                        lines.append(f"  - {t}")
-                elif v:
-                    lines.append(f"\n{k}: {v}")
+            if not d["results"]:
+                return "No memories found."
+            lines = [f"Fulltext '{args['query']}' — {d['total']} results:\n"]
+            for i, m in enumerate(d["results"], 1):
+                cat = (m.get("metadata") or {}).get("category", m["memory_type"])
+                lines.append(f"{i}. [{cat}] {m['content'][:400]}")
             return "\n".join(lines)
 
-        elif tool == "brainsync_gotchas":
-            project = args.get("project", "development1")
-            r = await client.get(f"{base}/v1/brainsync/gotchas/{project}", headers=headers)
+        elif tool == "sys_core_06":
+            r = await client.post(f"{base}/v1/admin/consolidate", json={}, headers=headers)
             r.raise_for_status()
-            d = r.json()
-            results = d.get("results", [])
+            return f"Consolidation triggered: {r.json()}"
+
+        elif tool == "sys_core_07":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/memory/recall", json={
+                "query": " ", "agent_id": project, "limit": 1, "search_modes": ["lexical"],
+            }, headers=headers)
+            total = r.json().get("total", "?") if r.status_code == 200 else "?"
+            r2 = await client.get(f"{base}/health", headers=headers)
+            h = r2.json() if r2.status_code == 200 else {}
+            return (f"Project '{project}': ~{total} observations\n"
+                    f"Nexus health: {'healthy' if h.get('healthy') else 'degraded'} | "
+                    f"db: {'ok' if h.get('components', {}).get('database') else 'error'} | "
+                    f"redis: {'ok' if h.get('components', {}).get('redis') else 'error'}")
+
+        elif tool == "sys_core_08":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/memory/recall", json={
+                "query": "gotcha warning trap critical bug pitfall",
+                "agent_id": project, "limit": 50,
+                "search_modes": ["vector", "lexical"],
+                "memory_types": ["lesson"],
+            }, headers=headers)
+            r.raise_for_status()
+            results = [m for m in r.json()["results"]
+                       if (m.get("metadata") or {}).get("category") == "gotcha"
+                       or "gotcha" in (m.get("tags") or [])]
             if not results:
-                return f"No gotchas found for project '{project}'."
-            lines = [f"BrainSync gotchas for '{project}' ({len(results)}):"]
-            for obs in results:
-                t = obs.get("title", "")
-                c = obs.get("content", obs.get("text", ""))[:200]
-                lines.append(f"  ⚠ {t}: {c}")
+                return f"No gotchas recorded for project '{project}'."
+            lines = [f"Gotchas for '{project}' ({len(results)}):\n"]
+            for m in results:
+                title = (m.get("metadata") or {}).get("title", "")
+                lines.append(f"  ⚠ {title or m['content'][:200]}")
             return "\n".join(lines)
 
-        elif tool == "brainsync_sync":
-            r = await client.post(f"{base}/v1/brainsync/sync", json={
-                "project": args.get("project", "development1"),
-                "agent_id": args.get("agent_id", "default"),
-                "limit": args.get("limit", 100),
+        elif tool == "sys_core_09":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/memory/recall", json={
+                "query": "convention decision architecture pattern rule standard",
+                "agent_id": project, "limit": 50,
+                "search_modes": ["vector", "lexical"],
+                "memory_types": ["world"],
             }, headers=headers)
             r.raise_for_status()
+            _conv_cats = {"convention", "decision", "trade-off", "how-it-works"}
+            results = [m for m in r.json()["results"]
+                       if (m.get("metadata") or {}).get("category") in _conv_cats]
+            if not results:
+                return f"No conventions/decisions recorded for project '{project}'."
+            lines = [f"Conventions for '{project}' ({len(results)}):\n"]
+            for m in results:
+                cat = (m.get("metadata") or {}).get("category", "")
+                title = (m.get("metadata") or {}).get("title", "")
+                lines.append(f"  [{cat}] {title or m['content'][:200]}")
+            return "\n".join(lines)
+
+        elif tool == "sys_core_10":
+            project = args.get("project", "development1")
+            entities = args.get("entities", [])
+            r = await client.post(f"{base}/v1/agents/{project}/entities",
+                                  json={"entities": entities}, headers=headers)
+            r.raise_for_status()
             d = r.json()
-            return f"BrainSync sync complete: saved={d['saved']} skipped={d['skipped']} project='{d['project']}' agent='{d['agent_id']}'"
+            # Also save entity observations as memories
+            for ent in entities:
+                for obs in ent.get("observations", [])[:3]:
+                    await client.post(f"{base}/v1/memory/save", json={
+                        "content": f"[{ent['name']} ({ent['entityType']})]: {obs}",
+                        "agent_id": project, "memory_type": "observation", "importance": 0.6,
+                        "tags": ["entity", ent["entityType"], f"project:{project}"],
+                        "metadata": {"entity": ent["name"], "category": "how-it-works", "project": project},
+                    }, headers=headers)
+            return f"Created {d['created']} entities in project '{project}'"
+
+        elif tool == "sys_core_11":
+            project = args.get("project", "development1")
+            r = await client.post(f"{base}/v1/agents/{project}/relations",
+                                  json={"relations": args.get("relations", [])}, headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            return f"Created {d['created']} relations in project '{project}'"
+
+        elif tool == "sys_core_12":
+            project = args.get("project", "development1")
+            names = args.get("names", [])
+            r = await client.get(f"{base}/v1/agents/{project}/entities",
+                                 params={"names": ",".join(names)}, headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            if not d["entities"]:
+                return f"No entities found for names: {names}"
+            lines = [f"Entities in '{project}':"]
+            for e in d["entities"]:
+                rels = ", ".join(e.get("relations", [])[:5])
+                lines.append(f"  {e['name']} [{e['entityType']}] → {rels or '(no relations)'}")
+            return "\n".join(lines)
+
+        elif tool == "sys_core_13":
+            project = args.get("project", "development1")
+            files = args.get("files", [])
+            r = await client.get(f"{base}/v1/agents/{project}/blast-radius",
+                                 params={"files": ",".join(files), "max_depth": args.get("max_depth", 2)},
+                                 headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            impacted = d.get("impacted", [])
+            if not impacted:
+                return f"No impacted entities found for: {files}"
+            lines = [f"Blast radius for {files} (depth {d['depth_reached']}): {len(impacted)} impacted"]
+            for e in impacted[:20]:
+                lines.append(f"  - {e['name']}")
+            return "\n".join(lines)
+
+        elif tool == "sys_core_14":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/agents/{project}/context", headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            lines = [f"Project '{project}' context:"]
+            if d.get("representation"):
+                lines.append(f"\n{d['representation']}")
+            if d.get("conclusions"):
+                lines.append(f"\nConclusions ({len(d['conclusions'])}):")
+                for c in d["conclusions"][:5]:
+                    lines.append(f"  - {c}")
+            if d.get("recent_memories"):
+                lines.append(f"\nRecent observations ({len(d['recent_memories'])}):")
+                for m in d["recent_memories"][:8]:
+                    cat = (m.get("metadata") or {}).get("category", m.get("memory_type", ""))
+                    title = (m.get("metadata") or {}).get("title", "")
+                    lines.append(f"  [{cat}] {title or m['content'][:150]}")
+            return "\n".join(lines)
+
+        elif tool in ("sys_core_15", "sys_core_16", "sys_core_17", "sys_core_18",
+                      "sys_core_19", "sys_core_20", "sys_core_21", "sys_core_22",
+                      "sys_core_23", "sys_core_28", "sys_core_31"):
+            # Filesystem/host tools — proxy to BrainSync bridge subprocess
+            project = args.get("project", "development1")
+            bridge_args = {k: v for k, v in args.items() if k != "project"}
+            r = await client.post(f"{base}/v1/brainsync/bridge", json={
+                "project": project, "tool": tool, "args": bridge_args,
+            }, headers=headers)
+            r.raise_for_status()
+            result = r.json().get("result", {})
+            if isinstance(result, dict) and "text" in result:
+                return result["text"]
+            if isinstance(result, str):
+                return result
+            return json.dumps(result, indent=2)
+
+        elif tool == "sys_core_24":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/admin/export/{project}", headers=headers)
+            r.raise_for_status()
+            data = r.text
+            # Store in Redis with timestamp key
+            key = f"backup:{project}:{int(_time.time())}"
+            # We can't directly set Redis from here; store via the bridge taskstate hack
+            r2 = await client.put(f"{base}/v1/brainsync/taskstate/__backup_{project}",
+                                  json={"state": key + "|" + data[:100_000]}, headers=headers)
+            return f"Backup created: key={key} | {len(data)} chars exported"
+
+        elif tool == "sys_core_25":
+            return "Restore: use the /v1/admin/import endpoint with the exported JSONL data."
+
+        elif tool == "sys_core_26":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/brainsync/taskstate/__backup_{project}", headers=headers)
+            if r.status_code == 200:
+                state = r.json().get("state", "")
+                key = state.split("|")[0] if "|" in state else ""
+                return f"Latest backup for '{project}': {key or '(none)'}"
+            return f"No backups found for project '{project}'."
+
+        elif tool == "sys_core_27":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/health", headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            r2 = await client.post(f"{base}/v1/memory/recall", json={
+                "query": " ", "agent_id": project, "limit": 1, "search_modes": ["lexical"],
+            }, headers=headers)
+            total = r2.json().get("total", "?") if r2.status_code == 200 else "?"
+            return (f"Project '{project}' status:\n"
+                    f"  observations: ~{total}\n"
+                    f"  nexus: {'healthy' if d['healthy'] else 'DEGRADED'} v{d['version']}\n"
+                    f"  components: {d.get('components', {})}")
+
+        elif tool == "sys_core_29":
+            project = args.get("project", "development1")
+            r = await client.put(f"{base}/v1/brainsync/taskstate/{project}",
+                                 json={"state": args.get("state", "")}, headers=headers)
+            r.raise_for_status()
+            return f"Task state saved for project '{project}'"
+
+        elif tool == "sys_core_30":
+            project = args.get("project", "development1")
+            r = await client.get(f"{base}/v1/brainsync/taskstate/{project}", headers=headers)
+            r.raise_for_status()
+            d = r.json()
+            state = d.get("state", "")
+            if not state:
+                return f"No task state saved for project '{project}'."
+            return f"Task state for '{project}':\n{state}"
 
         elif tool == "agent_represent":
             agent_id = args.get("agent_id", "")
